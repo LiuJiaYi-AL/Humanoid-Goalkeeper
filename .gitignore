@@ -67,3 +67,14 @@ legged_gym/legged_gym/scripts/wandb
 # other
 *.egg-info
 __pycache__
+
+# Isaac Lab / training outputs
+outputs/
+logs/
+runs/
+wandb/
+model_*.pt
+
+# Generated URDF→USD cache (recreate with scripts/convert_assets_to_usd.py)
+source/goalkeeper/data/assets/g1/
+source/goalkeeper/data/assets/ball/
