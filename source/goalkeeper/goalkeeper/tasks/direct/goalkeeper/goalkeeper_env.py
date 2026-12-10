@@ -25,21 +25,80 @@ from isaaclab.assets import Articulation, RigidObject
 from isaaclab.envs import DirectRLEnv
 from isaaclab.sensors import ContactSensor
 from isaaclab.sim.spawners.from_files import spawn_ground_plane
-from isaaclab.utils.math import quat_apply_inverse, sample_uniform
+from isaaclab.utils.math import quat_apply, quat_apply_inverse, sample_uniform
 
-from goalkeeper.assets import G1_INIT_JOINT_POS, G1_JOINT_NAMES, damping_for_joint, stiffness_for_joint
+from goalkeeper.assets import (
+    BALL_MASS,
+    BALL_RADIUS,
+    G1_FOOT_SOLE_OFFSET_Z,
+    G1_INIT_JOINT_POS,
+    G1_INIT_ROOT_Z,
+    G1_JOINT_NAMES,
+    damping_for_joint,
+    stiffness_for_joint,
+)
 from goalkeeper.utils.motion_lib import MotionLib, load_imitation_dataset
 
-from .goalkeeper_env_cfg import GoalkeeperEnvCfg
+from .goalkeeper_env_cfg import (
+    AMP_STYLE_KEYS,
+    AMP_STYLE_TO_REGION,
+    GoalkeeperEnvCfg,
+    classify_recorded_trajectories,
+    median_recorded_catch_xy,
+    recorded_release_index,
+    shift_recorded_ball_pos,
+)
 
-# Region id → motion / discriminator key (matches Gym HIMPPO).
-AMP_MOTION_KEYS = ("lefthand", "righthand", "leftjump", "rightjump", "leftstep", "rightstep")
+# One-shot terms that must not be multiplied by control dt. A save happens on
+# one step; scaling it by dt (~0.02) made a full catch worth ~1.6 while
+# ``alive`` paid ~300 per episode, so standing still dominated.
+ABSOLUTE_REWARD_KEYS = frozenset({"termination", "stopball", "success"})
+from .tuning_presets import apply_play_overrides  # noqa: F401  (re-exported for callers)
+
+# Back-compat alias for imports that still expect AMP_MOTION_KEYS.
+AMP_MOTION_KEYS = AMP_STYLE_KEYS
+
+
+def _apply_keeper_lock_window(cfg: GoalkeeperEnvCfg) -> None:
+    """Extend the episode across ``keeper_lock_s`` and set the ball trigger.
+
+    cosoccer freezes the keeper while the kicker winds up; the ball is kicked
+    at the strike frame and is NOT held by the lock. This env has no kicker,
+    so the ball is held at the serve point until the measured strike time
+    (``keeper_ball_trigger_s``) and then launched — independent of the keeper
+    freeze window (``keeper_lock_s``). ``episode_length_s`` grows by the lock
+    so the keeper has time to react after release. Safe to re-call; a second
+    call with the same values does not add the duration again.
+    """
+    lock_s = float(getattr(cfg, "keeper_lock_s", 0.0) or 0.0)
+    added = float(getattr(cfg, "_keeper_lock_added_s", 0.0) or 0.0)
+    # Ball trigger delay (measured kicker strike time), independent of the lock.
+    trigger_s = float(getattr(cfg, "keeper_ball_trigger_s", 0.0) or 0.0)
+    step_dt = float(cfg.sim.dt) * int(cfg.decimation)
+    if trigger_s > 0.0:
+        cfg.ball_spawn_delay_steps = max(int(cfg.ball_spawn_delay_steps), max(1, int(round(trigger_s / step_dt))))
+    if lock_s <= 0.0:
+        if added != 0.0:
+            cfg.episode_length_s = float(cfg.episode_length_s) - added
+            cfg._keeper_lock_added_s = 0.0
+        return
+    if added != lock_s:
+        cfg.episode_length_s = float(cfg.episode_length_s) - added + lock_s
+        cfg._keeper_lock_added_s = lock_s
 
 
 class GoalkeeperEnv(DirectRLEnv):
     cfg: GoalkeeperEnvCfg
 
     def __init__(self, cfg: GoalkeeperEnvCfg, render_mode: str | None = None, **kwargs):
+        # NOTE: apply_play_overrides() is intentionally NOT called here. The play
+        # scripts (play_himppo.py, play_recorded_balls.py, eval_himppo.py) call it
+        # themselves before gym.make, and may override fields afterwards (e.g.
+        # --episode_length_s). Re-applying it here would clobber those user
+        # overrides -- in particular resetting episode_length_s back to the play
+        # default (5 s), which made episodes time out before a delayed recorded
+        # ball could reach the keeper.
+        _apply_keeper_lock_window(cfg)
         super().__init__(cfg, render_mode, **kwargs)
 
         self.dt = self.step_dt
@@ -196,13 +255,15 @@ class GoalkeeperEnv(DirectRLEnv):
         if bool(bad_effort.any()):
             self.torque_limits = torch.where(bad_effort, urdf_effort, self.torque_limits)
 
-        # Ball / region bookkeeping.
-        six = n // 6
-        rem = n - 6 * six
+        # Ball / region bookkeeping (optionally restricted via cfg.amp.styles).
+        style_ids = self._resolve_active_style_ids()
+        num_styles = len(style_ids)
+        per = n // num_styles
+        rem = n - per * num_styles
         regions = []
-        for r in range(6):
-            count = six + (1 if r < rem else 0)
-            regions.append(torch.full((count,), r, dtype=torch.long, device=d))
+        for i, region_id in enumerate(style_ids):
+            count = per + (1 if i < rem else 0)
+            regions.append(torch.full((count,), region_id, dtype=torch.long, device=d))
         self.end_regions = torch.cat(regions)
 
         self.command_ranges = torch.zeros(n, 4, device=d)
@@ -232,18 +293,29 @@ class GoalkeeperEnv(DirectRLEnv):
         self.init_ranges[3] = self.cfg.command_ranges["2"]["maxh"][1]
 
         self.end_target = torch.zeros(n, 3, device=d)
-        self.catchstep = 50 * torch.ones(n, dtype=torch.int, device=d)
+        self.catchstep = self.cfg.catchstep_init * torch.ones(n, dtype=torch.int, device=d)
         self.dist = 5.0 * torch.ones(n, device=d)
+        # Effector (hand for regions 0-3, foot for 4/5) world pos used by
+        # _reward_stopball to tell a foot/hand save from a body block.
+        self.effector_pos = torch.zeros(n, 3, device=d)
+        # Pelvis world pos used to reject butt/pelvis blocks in _reward_stopball.
+        self.pelvis_pos = torch.zeros(n, 3, device=d)
         self.ball_vel = torch.zeros(n, device=d)
+        # Speed (m/s) at launch, used to grade how much of the shot the hand killed.
+        self.ball_launch_speed = torch.ones(n, device=d)
         self.has_in_air = torch.zeros(n, dtype=torch.bool, device=d)
         self.stop_flag = torch.zeros(n, device=d)
         self.success_flag = torch.zeros(n, device=d)
+        # success_flag stays 1 after a save; this marks that the one-shot bonus was paid.
+        self.success_rewarded = torch.zeros(n, device=d)
         self.success_rate = torch.zeros(n, 3, device=d)
         self.ball_start = torch.zeros(n, 3, device=d)
         self.ball_end = torch.zeros(n, 3, device=d)
         self.ball_last = torch.zeros(n, 3, device=d)
+        self._pending_ball_vel = torch.zeros(n, 3, device=d)
+        self._ball_launched = torch.zeros(n, dtype=torch.bool, device=d)
         self.vanish_step = torch.randint(0, 30, (n,), device=d)
-        self.startstep = 50 - random.randint(3, 10)
+        self.startstep = self._sample_startstep()
 
         self.obs_history = torch.zeros(n, self.actor_obs_length, device=d)
         self.noise_scale_vec = self._get_noise_scale_vec()
@@ -260,10 +332,65 @@ class GoalkeeperEnv(DirectRLEnv):
         self.base_ang_vel = torch.zeros(n, 3, device=d)
         self.projected_gravity = torch.zeros(n, 3, device=d)
         self.torso_pos = torch.zeros(n, 3, device=d)
+        # Unit +x vector for _reward_faceforward (torso facing-forward check).
+        self._unit_x = torch.tensor([1.0, 0.0, 0.0], device=d).expand(n, 3)
 
         # Cached policy / critic obs for HIM runner get_*_observations().
         self.obs_buf = torch.zeros(n, self.actor_obs_length, device=d)
         self.privileged_obs_buf = torch.zeros(n, self.num_privileged_obs, device=d)
+
+        # Recorded kicked-ball trajectories (optional; replaces synthetic
+        # ballistic serving when ``cfg.ball_trajectory_file`` is set).
+        self._recorded_start_pos = None  # (T, 3) release-frame pose per trajectory
+        self._recorded_start_vel = None  # (T, 3) release-frame velocity per trajectory
+        self._recorded_end_pos = None    # (T, 3) last-frame pose (for end_target prior)
+        self._num_recorded = 0
+        self._recorded_regions = torch.empty(0, dtype=torch.long, device=d)
+        # (2,) keeper-local xy where recorded balls cross catch height, or None.
+        self._keeper_place_offset = None
+        # Stage-1b kinematic slow-motion replay: full recorded pose/velocity
+        # sequences (padded to max length) so the ball can be driven along the
+        # exact recorded path at a stretched clock. ``_playback_traj_idx`` maps
+        # each env to the recorded trajectory it is replaying; ``_playback_t``
+        # is the per-env playback clock in recorded-frame units since release.
+        self._recorded_pos_full = None     # (num_recorded, max_T, 3) shifted to served coords
+        self._recorded_vel_full = None     # (num_recorded, max_T, 3)
+        self._recorded_len = torch.empty(0, dtype=torch.long, device=d)
+        self._recorded_release = torch.empty(0, dtype=torch.long, device=d)
+        self._playback_traj_idx = torch.zeros(n, dtype=torch.long, device=d)
+        self._playback_t = torch.zeros(n, device=d)
+        # Per-env kinematic state: position (served-coord local) and FULL
+        # trajectory-time velocity. During the recording these are snapped from
+        # the recorded frames; after the recording they are integrated with
+        # gravity at the slowed clock so the ball keeps following the SAME
+        # spatial parabola (and lands at the same point) as the original flight.
+        self._kin_pos = torch.zeros(n, 3, device=d)
+        self._kin_vel_tau = torch.zeros(n, 3, device=d)
+        # Per-env flag: once the kinematic ball touches the ground we hand it
+        # back to physics (sim ground contact handles bouncing/rolling) and stop
+        # overriding it. Lets the ball slide/bounce after landing instead of
+        # being frozen or sinking.
+        self._kin_done = torch.zeros(n, dtype=torch.bool, device=d)
+        # Kinematic stand, matching cosoccer ``keeper_lock_s``. Pose is rewritten
+        # every physics substep while ``_keeper_active_steps < _keeper_lock_steps``.
+        lock_s = float(self.cfg.keeper_lock_s)
+        self._keeper_lock_steps = int(round(lock_s / float(self.step_dt))) if lock_s > 0.0 else 0
+        self._keeper_active_steps = torch.zeros(n, dtype=torch.long, device=d)
+        self._keeper_freeze_pose = torch.zeros(n, 7, device=d)
+        self._keeper_freeze_pose[:, 3] = 1.0
+        self._keeper_freeze_dof = torch.zeros(n, self.num_dofs, device=d)
+        self._keeper_zero_root_vel = torch.zeros(n, 6, device=d)
+        self._keeper_zero_dof_vel = torch.zeros(n, self.num_dofs, device=d)
+        self._keeper_hold = None
+        if self._keeper_lock_steps > 0:
+            print(
+                f"[INFO] GoalkeeperEnv: keeper root and joints frozen for {lock_s:.2f}s "
+                f"({self._keeper_lock_steps} steps), ball hidden until release. "
+                f"Ball launch delay={int(self.cfg.ball_spawn_delay_steps)} steps "
+                f"(keeper_ball_trigger_s={float(self.cfg.keeper_ball_trigger_s):.2f}s, independent). "
+                f"episode_length_s={float(self.cfg.episode_length_s):.2f}s (includes the lock)."
+            )
+        self._load_recorded_balls()
 
     def _get_noise_scale_vec(self) -> torch.Tensor:
         noise_vec = torch.zeros(self.num_ballobs + 6 + 2 * self.num_dofs + self.num_actions, device=self.device)
@@ -282,12 +409,14 @@ class GoalkeeperEnv(DirectRLEnv):
         return noise_vec
 
     def _prepare_reward_function(self):
-        self.reward_scales = {k: v * self.dt for k, v in self.cfg.rew_scales.items() if v != 0.0}
+        self.reward_scales = {}
+        for key, value in self.cfg.rew_scales.items():
+            if value == 0.0:
+                continue
+            self.reward_scales[key] = float(value) if key in ABSOLUTE_REWARD_KEYS else float(value) * self.dt
         self.reward_names: list[str] = []
         self.reward_functions: list = []
         for name in self.reward_scales:
-            if name == "termination":
-                continue
             self.reward_names.append(name)
             self.reward_functions.append(getattr(self, f"_reward_{name}"))
 
@@ -301,16 +430,34 @@ class GoalkeeperEnv(DirectRLEnv):
             name: torch.zeros(self.num_envs, device=self.device) for name in self.reward_scales
         }
 
+    def _resolve_active_styles(self) -> list[str]:
+        """Return validated AMP style names from ``cfg.amp.styles``."""
+        styles = list(getattr(self.cfg.amp, "styles", AMP_STYLE_KEYS) or AMP_STYLE_KEYS)
+        if not styles:
+            raise ValueError("cfg.amp.styles is empty; provide at least one AMP style.")
+        unknown = [s for s in styles if s not in AMP_STYLE_TO_REGION]
+        if unknown:
+            raise ValueError(
+                f"Unknown AMP styles {unknown}. Choose from {list(AMP_STYLE_KEYS)}."
+            )
+        # Preserve canonical order, drop duplicates.
+        ordered = [k for k in AMP_STYLE_KEYS if k in set(styles)]
+        return ordered
+
+    def _resolve_active_style_ids(self) -> list[int]:
+        return [AMP_STYLE_TO_REGION[k] for k in self._resolve_active_styles()]
+
     def _init_motions(self):
-        """Load 6 region motion libraries for AMP expert sampling."""
+        """Load selected region motion libraries for AMP expert sampling."""
         self.motions: dict[str, MotionLib] = {}
         if not self.cfg.amp.enabled:
             return
 
+        active_styles = self._resolve_active_styles()
         folder = self.cfg.dataset.folder
         mapping_path = self.cfg.dataset.joint_mapping
         multidataset, mapping = load_imitation_dataset(folder, mapping_path)
-        missing = [k for k in AMP_MOTION_KEYS if k not in multidataset]
+        missing = [k for k in active_styles if k not in multidataset]
         if missing:
             raise FileNotFoundError(
                 f"AMP motion files missing under {folder}: {missing}. "
@@ -318,7 +465,7 @@ class GoalkeeperEnv(DirectRLEnv):
             )
 
         # Gym joint order so expert AMP obs match ``get_amp_observations`` / goalkeeper.pt.
-        for key in AMP_MOTION_KEYS:
+        for key in active_styles:
             self.motions[key] = MotionLib(
                 multidataset[key],
                 mapping,
@@ -421,6 +568,13 @@ class GoalkeeperEnv(DirectRLEnv):
     # State helpers
     # ------------------------------------------------------------------
 
+    def _sample_startstep(self) -> int:
+        lo = int(self.cfg.startstep_offset_min)
+        hi = int(self.cfg.startstep_offset_max)
+        if lo > hi:
+            lo, hi = hi, lo
+        return int(self.cfg.catchstep_init) - random.randint(lo, hi)
+
     def _refresh_intermediate_state(self):
         """Update kinematics caches used by rewards / obs / dones."""
         body_quat = self.robot.data.body_quat_w.torch
@@ -434,38 +588,62 @@ class GoalkeeperEnv(DirectRLEnv):
         self.base_ang_vel[:] = quat_apply_inverse(ub_quat, body_ang_vel[:, self.upper_body_index])
         self.projected_gravity[:] = quat_apply_inverse(ub_quat, self.gravity_vec)
         self.torso_pos[:] = body_pos[:, self.torso_index]
+        # Pelvis (hip/butt) world position -- used by _reward_stopball to reject
+        # body blocks: a save only counts if the pelvis is far from the ball, so
+        # a squat that drops the butt onto a ground ball can't farm stopball.
+        self.pelvis_pos[:] = body_pos[:, self.upper_body_index]
 
         ball_pos = self.ball.data.root_pos_w.torch
         ball_lin_vel = self.ball.data.root_lin_vel_w.torch
-        origins = self.scene.env_origins
+        goal_x = self._goal_plane_x()
 
-        ball_local_x = ball_pos[:, 0] - origins[:, 0]
-        approach = (ball_local_x < 0.5) & (ball_local_x > 0.1) & (ball_lin_vel[:, 0] - self.ball_vel < 2.0)
+        ball_local_x = ball_pos[:, 0] - goal_x
+        # Widen the tracking window so the effector (hand/foot) follows the
+        # actual ball earlier, rather than only reacting in the last 0.5 m.
+        # This encourages the keeper to extend the hand toward the ball in
+        # flight instead of waiting at the predicted landing spot.
+        approach = (ball_local_x < 1.5) & (ball_local_x > 0.1) & (ball_lin_vel[:, 0] - self.ball_vel < 2.0)
         approach_ids = approach.nonzero(as_tuple=False).flatten()
         self.end_target[approach_ids] = ball_pos[approach_ids].clone()
         self.end_target[:, 0] = torch.clip(
-            self.end_target[:, 0], min=origins[:, 0] + 0.1, max=origins[:, 0] + 1.0
+            self.end_target[:, 0], min=goal_x + 0.1, max=goal_x + 1.0
         )
 
         hand_pos = body_pos[:, self.hand_indices]
         hand_l, hand_r = hand_pos[:, 0], hand_pos[:, 1]
-        for region, hand in (
+        # Step saves (regions 4/5) block ground balls with the foot, not the hand.
+        foot_pos = body_pos[:, self.contact_feet_indices]
+        foot_l, foot_r = foot_pos[:, 0], foot_pos[:, 1]
+        for region, effector in (
             (0, hand_l),
             (1, hand_r),
             (2, hand_l),
             (3, hand_r),
-            (4, hand_l),
-            (5, hand_r),
+            (4, foot_l),
+            (5, foot_r),
         ):
             mask = self.end_regions == region
             if mask.any():
-                self.dist[mask] = torch.norm(self.end_target[mask] - hand[mask], dim=1)
+                self.dist[mask] = torch.norm(self.end_target[mask] - effector[mask], dim=1)
+                self.effector_pos[mask] = effector[mask]
 
     # ------------------------------------------------------------------
     # Control
     # ------------------------------------------------------------------
 
+    def _keeper_lock_mask(self):
+        """Envs still inside the kinematic freeze. ``None`` if the lock is disabled."""
+        if self._keeper_lock_steps <= 0:
+            return None
+        return self._keeper_active_steps < self._keeper_lock_steps
+
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
+        locked = self._keeper_lock_mask()
+        hold = locked is not None and bool(locked.any().item())
+        self._keeper_hold = locked if hold else None
+        if hold:
+            actions = actions.clone()
+            actions[locked] = 0.0
         clip = self.cfg.clip_actions
         # Policy actions are in Gym (G1_JOINT_NAMES) order.
         self.actions = torch.clip(actions, -clip, clip).to(self.device)
@@ -485,6 +663,8 @@ class GoalkeeperEnv(DirectRLEnv):
             self.joint_injection[:, self.curriculum_dof_indices] = 0.0
 
         self._compute_torques(self._gym_to_lab_dof(delayed))
+        if hold:
+            self.torques[locked] = 0.0
 
         # Ball drag + optional velocity nudge (Gym _randomize_balls).
         self._apply_ball_forces()
@@ -492,8 +672,32 @@ class GoalkeeperEnv(DirectRLEnv):
             self._push_robots()
 
         self.catchstep -= 1
+        if hold:
+            # catchstep >= startstep zeros the actor ball position. Keep it
+            # there so the visibility window starts when the body is released.
+            self.catchstep[locked] = self.startstep
+        self._maybe_launch_ball()
+        if self._keeper_lock_steps > 0:
+            self._keeper_active_steps += 1
 
     def _apply_action(self) -> None:
+        hold = self._keeper_hold
+        if hold is not None:
+            ids = hold.nonzero(as_tuple=False).flatten()
+            # Snap root and joints back to the planted stand and clear every
+            # velocity so this substep adds no displacement.
+            self.robot.write_root_pose_to_sim_index(
+                root_pose=self._keeper_freeze_pose[ids], env_ids=ids
+            )
+            self.robot.write_root_velocity_to_sim_index(
+                root_velocity=self._keeper_zero_root_vel[ids], env_ids=ids
+            )
+            self.robot.write_joint_position_to_sim_index(
+                position=self._keeper_freeze_dof[ids], env_ids=ids
+            )
+            self.robot.write_joint_velocity_to_sim_index(
+                velocity=self._keeper_zero_dof_vel[ids], env_ids=ids
+            )
         self.robot.set_joint_effort_target_index(target=self.torques)
 
     def _compute_torques(self, actions: torch.Tensor) -> None:
@@ -511,28 +715,172 @@ class GoalkeeperEnv(DirectRLEnv):
         torques = torques + self.actuation_offset + self.joint_injection
         self.torques = torch.clip(torques, -self.torque_limits, self.torque_limits)
 
+    def _maybe_launch_ball(self) -> None:
+        delay = int(self.cfg.ball_spawn_delay_steps)
+        if delay <= 0:
+            return
+        launch_ids = (
+            (~self._ball_launched)
+            & (self.episode_length_buf >= delay)
+        ).nonzero(as_tuple=False).flatten()
+        if len(launch_ids) == 0:
+            return
+        root_vel = torch.zeros(len(launch_ids), 6, device=self.device)
+        root_vel[:, :3] = self._pending_ball_vel[launch_ids]
+        self.ball.write_root_velocity_to_sim_index(root_velocity=root_vel, env_ids=launch_ids)
+        self._ball_launched[launch_ids] = True
+        self.ball_vel[launch_ids] = self._pending_ball_vel[launch_ids, 0]
+
+    def _hold_ball_before_launch(self) -> None:
+        delay = int(self.cfg.ball_spawn_delay_steps)
+        if delay <= 0:
+            return
+        hold_ids = (~self._ball_launched).nonzero(as_tuple=False).flatten()
+        if len(hold_ids) == 0:
+            return
+        ball_pose = torch.zeros(len(hold_ids), 7, device=self.device)
+        ball_pose[:, :3] = self.ball_start[hold_ids]
+        ball_pose[:, 3:7] = torch.tensor([0.0, 0.0, 0.0, 1.0], device=self.device)
+        self.ball.write_root_pose_to_sim_index(root_pose=ball_pose, env_ids=hold_ids)
+        self.ball.write_root_velocity_to_sim_index(
+            root_velocity=torch.zeros(len(hold_ids), 6, device=self.device),
+            env_ids=hold_ids,
+        )
+
     def _apply_ball_forces(self):
+        self._hold_ball_before_launch()
+        # Stage-1b kinematic slow-motion replay: drive the ball along the exact
+        # recorded path (pose override) at a stretched clock. Bypasses physics
+        # integration for the ball entirely; gravity droop over one step is
+        # re-snapped next step (sub-cm). Only active for launched envs; the
+        # not-yet-launched ones are held by _hold_ball_before_launch above.
+        if self._num_recorded > 0 and bool(getattr(self.cfg, "recorded_ball_kinematic", False)):
+            self._drive_recorded_ball_kinematic()
+            return
+        # Recorded kicks are free flight after the foot leaves the ball: the
+        # cosoccer recorder has no drag and no velocity noise. Leaving the
+        # synthetic drag on makes the replay slower and lower than the recording.
+        if self._num_recorded > 0:
+            return
+        pending = int(self.cfg.ball_spawn_delay_steps) > 0
+        if pending and not self._ball_launched.any():
+            return
+        active = self._ball_launched if pending else torch.ones(
+            self.num_envs, dtype=torch.bool, device=self.device
+        )
+        if not active.any():
+            return
         # Apply drag in velocity space. Permanent-wrench GPU apply hits
         # misaligned-address errors with the converted ball USD on some drivers.
         airforce = self._compute_drag_force()
-        airforce = airforce + torch.empty_like(airforce).uniform_(-0.5, 0.5)
-        mass = 0.1
+        if not self.cfg.play:
+            airforce = airforce + torch.empty_like(airforce).uniform_(-0.5, 0.5)
+        if pending:
+            airforce = airforce * active.unsqueeze(-1)
         root_vel = self.ball.data.root_vel_w.torch.clone()
-        root_vel[:, :3] = root_vel[:, :3] + airforce * (self.physics_dt / mass)
+        root_vel[:, :3] = root_vel[:, :3] + airforce * (self.physics_dt / BALL_MASS)
 
         if self.common_step_counter > 0 and (self.common_step_counter % self.ball_interval == 0):
             max_vel = self.cfg.max_ball_vel
-            root_vel[:, :3] = root_vel[:, :3] + sample_uniform(
-                -max_vel, max_vel, root_vel[:, :3].shape, self.device
-            )
+            delta = sample_uniform(-max_vel, max_vel, root_vel[:, :3].shape, self.device)
+            if pending:
+                delta = delta * active.unsqueeze(-1)
+            root_vel[:, :3] = root_vel[:, :3] + delta
 
+        if pending:
+            root_vel[~active] = 0.0
         self.ball.write_root_velocity_to_sim_index(root_velocity=root_vel)
 
-    def _compute_drag_force(self, rho=1.225, drag_coeff=0.47, radius=0.1) -> torch.Tensor:
+    def _compute_drag_force(self, rho=1.225, drag_coeff=0.47, radius=BALL_RADIUS) -> torch.Tensor:
         velocity = self.ball.data.root_lin_vel_w.torch
         cross_area = math.pi * (radius**2)
         speed = torch.norm(velocity, dim=1, keepdim=True)
         return -0.5 * rho * drag_coeff * cross_area * speed * velocity
+
+    def _drive_recorded_ball_kinematic(self) -> None:
+        """Stage-1b: drive the ball along the recorded path at a stretched clock.
+
+        The ball follows the EXACT recorded spatial path (and lands at the same
+        point as the original full-speed flight), only s times slower. Two phases:
+
+        * In-recording: snap pos/vel from the interpolated recorded frames. The
+          written sim velocity is s * recorded_vel (the apparent slowed speed).
+        * Past-recording (the cosoccer recorder stops mid-flight, before the
+          ball lands): keep integrating the SAME parabola with the FULL recorded
+          end velocity and gravity, but advance trajectory-time tau by s*dt per
+          step (not dt). Because the spatial parabola is pos(tau)=p0+v0*tau+
+          0.5*g*tau^2, sampling it at s-slowed tau yields the identical spatial
+          curve -- so the landing point matches the original. We must NOT hand
+          the ball to physics with a scaled velocity: real gravity + s*v lands
+          short (the bug this fixes). Gravity is integrated here (not by the
+          sim) so it stays consistent with the slowed clock; the pose override
+          each step cancels any sim gravity droop.
+
+        Not-yet-launched envs are left to _hold_ball_before_launch.
+        """
+        if not self._ball_launched.any():
+            return
+        s = float(getattr(self.cfg, "recorded_ball_vel_scale", 1.0))
+        g = 9.81
+        dtau = s * self.dt                       # trajectory-time advance per control step
+        launched = self._ball_launched.nonzero(as_tuple=False).flatten()
+        traj = self._playback_traj_idx[launched]
+        release = self._recorded_release[traj]
+        flen = self._recorded_len[traj].float()
+        f = release.float() + self._playback_t[launched]   # float frame index since release
+        in_rec = f < (flen - 1.0)
+
+        # --- in-recording: snap from the recording (exact path) ---
+        if in_rec.any():
+            drv = launched[in_rec]
+            traj_d = traj[in_rec]
+            fd = torch.clamp(f[in_rec], max=(flen[in_rec] - 2.0))
+            f0 = fd.floor().long()
+            frac = (fd - f0.float()).unsqueeze(-1)
+            pos0 = self._recorded_pos_full[traj_d, f0]
+            pos1 = self._recorded_pos_full[traj_d, f0 + 1]
+            vel0 = self._recorded_vel_full[traj_d, f0]
+            vel1 = self._recorded_vel_full[traj_d, f0 + 1]
+            self._kin_pos[drv] = pos0 + (pos1 - pos0) * frac
+            self._kin_vel_tau[drv] = vel0 + (vel1 - vel0) * frac
+
+        # --- past-recording: integrate the same parabola at the slowed clock ---
+        # Only drive envs still in flight and not yet handed to physics.
+        active_past = (~in_rec) & (~self._kin_done[launched])
+        if active_past.any():
+            drv_p = launched[active_past]
+            p = self._kin_pos[drv_p].clone()
+            v = self._kin_vel_tau[drv_p].clone()
+            p = p + v * dtau
+            p[:, 2] = p[:, 2] - 0.5 * g * dtau * dtau
+            v[:, 2] = v[:, 2] - g * dtau
+            # Ground contact: hand the ball to physics (sim handles bouncing/
+            # rolling with the last written slowed velocity) -- do NOT force
+            # it to stop and do NOT clamp underground. Mark this env done so
+            # we stop overriding it and let the sim take over.
+            just_landed = (p[:, 2] <= BALL_RADIUS) & (~self._kin_done[drv_p])
+            self._kin_done[drv_p[just_landed]] = True
+            keep = ~just_landed
+            if keep.any():
+                drv_k = drv_p[keep]
+                self._kin_pos[drv_k] = p[keep]
+                self._kin_vel_tau[drv_k] = v[keep]
+
+        # --- write all launched envs still under kinematic control ---
+        driving = launched[~self._kin_done[launched]]
+        if driving.numel() > 0:
+            pos = self._kin_pos[driving].clone()
+            vel_app = self._kin_vel_tau[driving] * s
+            origins = self.scene.env_origins[driving]
+            pose = torch.zeros(len(driving), 7, device=self.device)
+            pose[:, :3] = pos + origins
+            pose[:, 3:7] = torch.tensor([0.0, 0.0, 0.0, 1.0], device=self.device)
+            root_vel = torch.zeros(len(driving), 6, device=self.device)
+            root_vel[:, :3] = vel_app
+            self.ball.write_root_pose_to_sim_index(root_pose=pose, env_ids=driving)
+            self.ball.write_root_velocity_to_sim_index(root_velocity=root_vel, env_ids=driving)
+            self.ball_vel[driving] = torch.norm(vel_app, dim=-1)
+        self._playback_t[launched] = self._playback_t[launched] + s
 
     def _push_robots(self):
         max_vel = self.cfg.max_push_vel_xy
@@ -627,6 +975,17 @@ class GoalkeeperEnv(DirectRLEnv):
         """Per-frame AMP state: absolute DoF positions (Gym / G1_JOINT_NAMES order), shape (N, 29)."""
         return self._lab_to_gym_dof(self.robot.data.joint_pos.torch).clone()
 
+    def get_amp_reward_mask(self) -> torch.Tensor:
+        """1 while the ball is still in front and untouched, else 0.
+
+        Reference clips are the save itself. Scoring the two seconds of standing
+        against a dive pins the discriminator at "fake" for the whole episode,
+        so the reach never gets a similarity gradient.
+        """
+        ball_pos = self.ball.data.root_pos_w.torch
+        in_flight = (ball_pos[:, 0] - self._goal_plane_x() > 0.05) & (self.stop_flag == 0)
+        return in_flight.float()
+
     # ------------------------------------------------------------------
     # Rewards
     # ------------------------------------------------------------------
@@ -665,17 +1024,21 @@ class GoalkeeperEnv(DirectRLEnv):
         self._refresh_intermediate_state()
 
         body_pos = self.robot.data.body_pos_w.torch
-        knee_low = torch.min(body_pos[:, self.knee_indices, 2], dim=-1).values < 0.10
-        gravity_term = torch.norm(self.projected_gravity[:, 0:2], dim=-1) > 0.8
+        knee_low = torch.min(body_pos[:, self.knee_indices, 2], dim=-1).values < self.cfg.termination_knee_height
+        gravity_term = torch.norm(self.projected_gravity[:, 0:2], dim=-1) > self.cfg.termination_gravity_xy
 
         net_forces = self._contact_sensor.data.net_forces_w.torch
         if net_forces is not None and len(self._feet_sensor_ids) > 0:
             foot_forces = net_forces[:, self._feet_sensor_ids]
-            sharp = torch.mean(torch.norm(foot_forces, dim=-1), dim=-1) > 1.5 * self.cfg.max_contact_force
+            sharp = torch.mean(torch.norm(foot_forces, dim=-1), dim=-1) > (
+                self.cfg.termination_sharp_contact_mult * self.cfg.max_contact_force
+            )
         else:
             sharp = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
         terminated = knee_low | gravity_term | sharp
+        if not self.cfg.terminate_on_fall:
+            terminated = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         time_out = self.episode_length_buf >= self.max_episode_length - 1
         return terminated, time_out
 
@@ -692,10 +1055,13 @@ class GoalkeeperEnv(DirectRLEnv):
 
         # Log episode reward means + per-env terminal stats (for eval / tuning).
         self.extras.setdefault("log", {})
+        length = torch.clip(self.episode_length_buf[env_ids], min=1)
         for key in self.episode_sums:
-            self.extras["log"][f"Episode_Reward/{key}"] = torch.mean(
-                self.episode_sums[key][env_ids] / torch.clip(self.episode_length_buf[env_ids], min=1) / self.dt
-            ).item()
+            summed = self.episode_sums[key][env_ids]
+            if key in ABSOLUTE_REWARD_KEYS:
+                self.extras["log"][f"Episode_Reward/{key}"] = torch.mean(summed).item()
+            else:
+                self.extras["log"][f"Episode_Reward/{key}"] = torch.mean(summed / length / self.dt).item()
             self.episode_sums[key][env_ids] = 0.0
 
         # Snapshot before success_flag is cleared by ball/root reset below.
@@ -719,6 +1085,7 @@ class GoalkeeperEnv(DirectRLEnv):
         self.last_dof_vel[env_ids] = 0.0
         self.last_torques[env_ids] = 0.0
         self.obs_history[env_ids] = 0.0
+        self._keeper_active_steps[env_ids] = 0
 
         if self.cfg.randomize_kp:
             self.Kp_factors[env_ids] = sample_uniform(
@@ -737,7 +1104,7 @@ class GoalkeeperEnv(DirectRLEnv):
 
         # Curriculum update (every ~500 policy steps of resets).
         if (self.common_step_counter - self.last_step_counter) > 500:
-            self.startstep = 50 - random.randint(3, 10)
+            self.startstep = self._sample_startstep()
             self.curriculumupdate = int(torch.mean(self.episode_length_buf[env_ids].float()).item() / 50.0)
             self.command_ranges[:, 0] = torch.clip(
                 self.command_ranges[:, 0] - 0.3 * self.curriculumupdate,
@@ -780,17 +1147,49 @@ class GoalkeeperEnv(DirectRLEnv):
 
         joint_vel = torch.zeros_like(joint_pos)
         self.init_dof_pos[env_ids] = joint_pos.clone()
+        self._keeper_freeze_dof[env_ids] = joint_pos
         self.robot.write_joint_position_to_sim_index(position=joint_pos, env_ids=env_ids)
         self.robot.write_joint_velocity_to_sim_index(velocity=joint_vel, env_ids=env_ids)
+
+    def _plant_root_from_feet(self, env_ids: torch.Tensor, root_pose: torch.Tensor) -> torch.Tensor:
+        """Shift root z so the lower foot sole sits on the env ground (handles random squat)."""
+        # Write a provisional root pose so FK reflects the just-reset joint angles.
+        self.robot.write_root_pose_to_sim_index(root_pose=root_pose, env_ids=env_ids)
+        foot_pos = self.robot.data.body_pos_w.torch[env_ids][:, self.contact_feet_indices]
+        foot_quat = self.robot.data.body_quat_w.torch[env_ids][:, self.contact_feet_indices]
+        # Sole point ≈ ankle frame origin + local (0, 0, -sole_offset).
+        sole_offset = torch.tensor(
+            [0.0, 0.0, -G1_FOOT_SOLE_OFFSET_Z], device=self.device, dtype=foot_pos.dtype
+        ).view(1, 1, 3)
+        sole_pos = foot_pos + quat_apply(foot_quat.reshape(-1, 4), sole_offset.expand_as(foot_pos).reshape(-1, 3)).view(
+            foot_pos.shape
+        )
+        lowest_sole_z = sole_pos[:, :, 2].amin(dim=1)
+        ground_z = self.scene.env_origins[env_ids, 2]
+        root_pose = root_pose.clone()
+        root_pose[:, 2] = root_pose[:, 2] - (lowest_sole_z - ground_z)
+        return root_pose
 
     def _reset_root_and_ball(self, env_ids: torch.Tensor):
         origins = self.scene.env_origins[env_ids]
 
         root_pose = self.robot.data.default_root_pose.torch[env_ids].clone()
-        root_pose[:, :3] = origins + torch.tensor([0.0, 0.0, 0.8], device=self.device)
+        # Provisional height; corrected below from foot FK + sole offset.
+        # Recorded kicks cross catch height behind the env origin, so the
+        # keeper stands on that point instead of in front of the landing.
+        root_pose[:, :3] = origins
+        root_pose[:, 2] = origins[:, 2] + G1_INIT_ROOT_Z
+        if self._keeper_place_offset is not None:
+            root_pose[:, 0] = root_pose[:, 0] + self._keeper_place_offset[0]
+            root_pose[:, 1] = root_pose[:, 1] + self._keeper_place_offset[1]
         root_pose[:, 3:7] = torch.tensor([0.0, 0.0, 0.0, 1.0], device=self.device)  # xyzw
-        root_vel = sample_uniform(-0.3, 0.3, (len(env_ids), 6), self.device)
+        root_pose = self._plant_root_from_feet(env_ids, root_pose)
+        if self.cfg.play or self._keeper_lock_steps > 0:
+            root_vel = torch.zeros(len(env_ids), 6, device=self.device)
+        else:
+            root_vel = sample_uniform(-0.3, 0.3, (len(env_ids), 6), self.device)
 
+        self._keeper_freeze_pose[env_ids] = root_pose
         self.robot.write_root_pose_to_sim_index(root_pose=root_pose, env_ids=env_ids)
         self.robot.write_root_velocity_to_sim_index(root_velocity=root_vel, env_ids=env_ids)
 
@@ -805,23 +1204,253 @@ class GoalkeeperEnv(DirectRLEnv):
         self.ball.write_root_velocity_to_sim_index(root_velocity=ball_root_vel, env_ids=env_ids)
 
         self.ball_vel[env_ids] = ball_vel[:, 0]
+        launch_vel = self._pending_ball_vel[env_ids] if int(self.cfg.ball_spawn_delay_steps) > 0 else ball_vel
+        self.ball_launch_speed[env_ids] = torch.linalg.vector_norm(launch_vel, dim=-1).clamp(min=1.0)
         self.has_in_air[env_ids] = False
         self.stop_flag[env_ids] = 0.0
         self.success_flag[env_ids] = 0.0
+        self.success_rewarded[env_ids] = 0.0
         self.dist[env_ids] = 5.0
+        self.effector_pos[env_ids] = 0.0
+        self.pelvis_pos[env_ids] = 0.0
         self.ball_last[env_ids] = 0.0
         self.vanish_step[env_ids] = torch.randint(0, 30, (len(env_ids),), device=self.device)
+        self._ball_launched[env_ids] = int(self.cfg.ball_spawn_delay_steps) <= 0
+        # Only clear the pending launch velocity when delayed launch is disabled.
+        # When ball_spawn_delay_steps > 0, assign_ball_states() already stored the
+        # recorded/synthetic kick velocity into _pending_ball_vel for _maybe_launch_ball
+        # to inject after the delay; zeroing it here would make the ball never move.
+        if int(self.cfg.ball_spawn_delay_steps) <= 0:
+            self._pending_ball_vel[env_ids] = 0.0
+
+    def _sample_ball_flight_time(self) -> torch.Tensor:
+        lo = float(self.cfg.ball_flight_time_min)
+        hi = float(self.cfg.ball_flight_time_max)
+        if lo > hi:
+            lo, hi = hi, lo
+        if self.cfg.play:
+            # Slower balls give Gym ckpt more recovery time on Isaac Sim.
+            lo = max(lo, 0.75)
+            hi = max(hi, lo + 0.65)
+        return lo + (hi - lo) * torch.rand(1, dtype=torch.float, device=self.device)
+
+    def _load_recorded_balls(self) -> None:
+        """Load recorded kicked-ball trajectories from ``cfg.ball_trajectory_file``.
+
+        The initial state is the kick-release frame (first speed burst), not
+        frame 0 and not the global speed peak. Frame 0 is still mid-strike.
+        A later bounce can outrun the release, and spawning there puts the
+        ball next to the keeper instead of ~10 m in front, which is the
+        cosoccer serve distance. Physics then integrates gravity only (drag
+        is skipped in ``_apply_ball_forces``), matching the recorder. The
+        last-frame pose is kept as an ``end_target`` prior for obs/reward.
+        """
+        path = getattr(self.cfg, "ball_trajectory_file", None)
+        if not path:
+            return
+        import os
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"ball_trajectory_file not found: {path}")
+        data = torch.load(path, map_location="cpu", weights_only=False)
+        trajs = data["trajectories"]
+        if not trajs:
+            raise ValueError(f"No trajectories in {path}")
+        release = []
+        start_pos = []
+        start_vel = []
+        full_pos_list = []   # list of (T_j, 3) per trajectory (for stage-1b kinematic replay)
+        full_vel_list = []   # list of (T_j, 3) per trajectory
+        for t in trajs:
+            vel = t["vel"].float()
+            pos = t["pos"].float()
+            # First contact is still mid-strike. The release is the local
+            # speed peak of that first burst, not a later bounce.
+            k = recorded_release_index(vel)
+            release.append(k)
+            start_pos.append(pos[k])
+            start_vel.append(vel[k])
+            full_pos_list.append(pos)
+            full_vel_list.append(vel)
+        release = torch.tensor(release)
+        start_pos = torch.stack(start_pos, dim=0)
+        start_vel = torch.stack(start_vel, dim=0)
+        end_pos = torch.stack([t["pos"][-1] for t in trajs], dim=0).float()
+        self._recorded_start_pos = start_pos.to(self.device)
+        self._recorded_start_vel = start_vel.to(self.device)
+        self._recorded_end_pos = end_pos.to(self.device)
+        self._num_recorded = len(trajs)
+        # Stand on the median of the balls that are actually served (after
+        # start-x / lateral shift), same point play_recorded_balls uses.
+        served_pos = shift_recorded_ball_pos(
+            start_pos,
+            getattr(self.cfg, "recorded_ball_start_x", None),
+            float(getattr(self.cfg, "recorded_ball_lateral_shift", 0.0) or 0.0),
+        )
+        self._keeper_place_offset = self._catch_point_offset(served_pos, start_vel)
+        # Tag each trajectory with the style whose landing window it falls into,
+        # measured at the keeper plane. Balls that miss every window are dropped
+        # so the region head, AMP discriminator, and effector reward all see a
+        # consistent label. Without this, --styles would stamp every env with a
+        # fixed region while the recorded ball flies anywhere.
+        if self._keeper_place_offset is not None:
+            keeper_xy = (float(self._keeper_place_offset[0]), float(self._keeper_place_offset[1]))
+        else:
+            keeper_xy = (0.0, 0.0)
+        regions, landing = classify_recorded_trajectories(
+            served_pos, start_vel, keeper_xy, float(getattr(self.cfg, "recorded_ball_catch_height", 1.0))
+        )
+        keep = regions >= 0
+        n_dropped = int((~keep).sum().item())
+        if n_dropped > 0:
+            print(
+                f"[INFO] GoalkeeperEnv: dropping {n_dropped}/{len(trajs)} recorded "
+                f"trajectories that do not land in any style window "
+                f"(y_rel,z outside the six command_ranges)."
+            )
+        self._recorded_start_pos = served_pos[keep].to(self.device)
+        self._recorded_start_vel = start_vel[keep].to(self.device)
+        self._recorded_end_pos = end_pos[keep].to(self.device)
+        self._recorded_regions = regions[keep].to(self.device)
+        self._num_recorded = int(keep.sum().item())
+        # Stage-1b kinematic replay needs the full per-trajectory pose/velocity
+        # sequences, shifted by the same per-traj delta that placed the release
+        # frame at (start_x, y+lateral_shift) so the whole flight translates
+        # consistently. Pad to max length with the last valid frame so clamping
+        # beyond the recording holds the landing pose.
+        max_t = max(int(p.shape[0]) for p in full_pos_list)
+        delta = served_pos - start_pos  # (N, 3) per-traj translation applied to release frame
+        pos_pad = torch.zeros(len(trajs), max_t, 3, dtype=torch.float)
+        vel_pad = torch.zeros(len(trajs), max_t, 3, dtype=torch.float)
+        len_pad = torch.zeros(len(trajs), dtype=torch.long)
+        for j, (p, v) in enumerate(zip(full_pos_list, full_vel_list)):
+            tj = p.shape[0]
+            pos_pad[j, :tj] = p + delta[j].unsqueeze(0)
+            vel_pad[j, :tj] = v
+            if tj < max_t:  # repeat last frame for clamping safety
+                pos_pad[j, tj:] = pos_pad[j, tj - 1]
+                vel_pad[j, tj:] = vel_pad[j, tj - 1]
+            len_pad[j] = tj
+        self._recorded_pos_full = pos_pad[keep].to(self.device)
+        self._recorded_vel_full = vel_pad[keep].to(self.device)
+        self._recorded_len = len_pad[keep].to(self.device)
+        self._recorded_release = release[keep].to(self.device)
+        if self._num_recorded == 0:
+            raise ValueError(
+                f"No recorded trajectories land in a style window for {path}; "
+                f"check recorded_ball_start_x / lateral_shift or re-record closer kicks."
+            )
+        # Histogram of kept styles.
+        style_names = list(AMP_STYLE_KEYS)
+        counts = [int((self._recorded_regions == i).sum().item()) for i in range(6)]
+        kept_str = ", ".join(f"{style_names[i]}={counts[i]}" for i in range(6) if counts[i])
+        print(
+            f"[INFO] GoalkeeperEnv: kept {self._num_recorded} tagged trajectories "
+            f"({kept_str})."
+        )
+        print(
+            f"[INFO] GoalkeeperEnv: loaded {self._num_recorded} recorded ball "
+            f"trajectories from {path} (replacing synthetic ballistic serving). "
+            f"release frame [{int(release.min())},{int(release.max())}], "
+            f"start x: [{start_pos[:,0].min():.2f},{start_pos[:,0].max():.2f}] m, "
+            f"mean speed {torch.norm(start_vel,dim=-1).mean():.2f} m/s, "
+            f"mean vz {start_vel[:,2].mean():.2f} m/s"
+        )
+        if self._keeper_place_offset is not None:
+            ox, oy = self._keeper_place_offset.tolist()
+            print(
+                f"[INFO] GoalkeeperEnv: keeper placed at the z="
+                f"{float(self.cfg.recorded_ball_catch_height):.2f} m catch point "
+                f"(x={ox:.2f} m, y={oy:.2f} m). At the origin the ball is still overhead."
+            )
+
+    def _catch_point_offset(self, pos: torch.Tensor, vel: torch.Tensor) -> torch.Tensor | None:
+        """Median keeper-local (x, y) where the served ball descends through catch height.
+
+        ``pos`` / ``vel`` are release-frame states after spawn shifts, shape (N, 3).
+        Returns None when placement is disabled or no trajectory reaches the height.
+        """
+        if not getattr(self.cfg, "recorded_ball_place_keeper", False):
+            return None
+        height = float(getattr(self.cfg, "recorded_ball_catch_height", 1.0))
+        med = median_recorded_catch_xy(pos.detach().cpu(), vel.detach().cpu(), height)
+        if med is None:
+            return None
+        return med.to(self.device)
+
+    def _goal_plane_x(self) -> torch.Tensor:
+        """World x of the goal line: env origin, or the keeper's catch-point x."""
+        x = self.scene.env_origins[:, 0]
+        if self._keeper_place_offset is not None:
+            x = x + self._keeper_place_offset[0]
+        return x
 
     def assign_ball_states(self, ball_ids: torch.Tensor, g: float = 9.81) -> torch.Tensor:
         dtype = torch.float
         device = self.device
         n = len(ball_ids)
 
-        self.catchstep[ball_ids] = 50
+        self.catchstep[ball_ids] = int(self.cfg.catchstep_init)
 
+        # --- recorded-ball replay: pure initial conditions from a kicked ball ---
+        if self._num_recorded > 0:
+            if self.cfg.ball_trajectory_random:
+                idx = torch.randint(0, self._num_recorded, (n,), device=device)
+            else:
+                idx = torch.arange(n, device=device) % self._num_recorded
+            ball_vel = self._recorded_start_vel[idx].clone()
+            lateral_shift = float(getattr(self.cfg, "recorded_ball_lateral_shift", 0.0) or 0.0)
+            # Same shift the keeper offset was computed from, so the stand point
+            # stays on the median of these served flights.
+            ball_start_local = shift_recorded_ball_pos(
+                self._recorded_start_pos[idx],
+                getattr(self.cfg, "recorded_ball_start_x", None),
+                lateral_shift,
+            )
+            ball_end_local = self._recorded_end_pos[idx].clone()
+            if lateral_shift != 0.0:
+                ball_end_local[:, 1] += lateral_shift
+            # Stamp each env with the style label of the trajectory it just drew,
+            # so the region head / AMP / effector reward match this ball's landing.
+            self.end_regions[ball_ids] = self._recorded_regions[idx]
+
+            origins = self.scene.env_origins[ball_ids]
+            self.ball_start[ball_ids] = ball_start_local + origins
+            self.ball_start[ball_ids, 2] = ball_start_local[:, 2]
+            self.ball_end[ball_ids] = ball_end_local + origins
+            self.ball_end[ball_ids, 2] = ball_end_local[:, 2]
+            # end_target prior: where the recorded ball ended up (keeper-local +
+            # origin). The dynamic approach detector in _refresh_state refines
+            # this once the ball is in flight.
+            self.end_target[ball_ids] = ball_end_local + origins
+            self._pending_ball_vel[ball_ids] = ball_vel
+            # Stage-1b kinematic replay: remember which recorded trajectory each
+            # env is replaying and reset its playback clock. Motion is driven
+            # by _apply_ball_forces (pose override), so the launch velocity is
+            # irrelevant -- zero the pending vel to avoid a physics kick.
+            if self._recorded_pos_full is not None and bool(getattr(self.cfg, "recorded_ball_kinematic", False)):
+                self._playback_traj_idx[ball_ids] = idx
+                self._playback_t[ball_ids] = 0.0
+                self._pending_ball_vel[ball_ids] = 0.0
+                # Seed kinematic state at the release frame (served-coord local pos,
+                # full recorded release velocity). _drive_recorded_ball_kinematic
+                # refreshes these from the recording each step while in-flight.
+                self._kin_pos[ball_ids] = ball_start_local
+                self._kin_vel_tau[ball_ids] = self._recorded_start_vel[idx]
+                self._kin_done[ball_ids] = False
+                # Kinematic replay drives the ball via pose override; return zero
+                # velocity so _reset_idx writes no physics kick at reset.
+                self._ball_launched[ball_ids] = int(self.cfg.ball_spawn_delay_steps) <= 0
+                return torch.zeros_like(ball_vel)
+            if int(self.cfg.ball_spawn_delay_steps) > 0:
+                self._ball_launched[ball_ids] = False
+                return torch.zeros_like(ball_vel)
+            self._ball_launched[ball_ids] = True
+            return ball_vel
+
+        # --- default: synthetic ballistic serving between random start/end ---
         ball_start_local = torch.stack(
             [
-                2.0 * torch.rand(n, dtype=dtype, device=device) + 3.0,
+                1.0 * torch.rand(n, dtype=dtype, device=device) + 3.0,
                 torch.rand(n, dtype=dtype, device=device) * (self.init_ranges[1] - self.init_ranges[0])
                 + self.init_ranges[0],
                 torch.rand(n, dtype=dtype, device=device) * (self.init_ranges[3] - self.init_ranges[2])
@@ -851,15 +1480,18 @@ class GoalkeeperEnv(DirectRLEnv):
         catch_prop = (0.1 - ball_start_local[:, 0:1]) / (ball_end_local[:, 0:1] - ball_start_local[:, 0:1])
         delta_pos = self.ball_end[ball_ids] - self.ball_start[ball_ids]
 
-        t_flight = 0.4 + 0.6 * torch.rand(1, dtype=dtype, device=device)
-        if self.cfg.play:
-            t_flight = 0.5 + 0.5 * torch.rand(1, dtype=dtype, device=device)
+        t_flight = self._sample_ball_flight_time()
 
         self.end_target[ball_ids] = self.ball_start[ball_ids] + delta_pos * catch_prop
 
         ball_vel = torch.empty_like(delta_pos)
         ball_vel[:, 0:2] = delta_pos[:, 0:2] / t_flight
         ball_vel[:, 2] = (delta_pos[:, 2] + 0.5 * g * t_flight**2) / t_flight
+        self._pending_ball_vel[ball_ids] = ball_vel
+        if int(self.cfg.ball_spawn_delay_steps) > 0:
+            self._ball_launched[ball_ids] = False
+            return torch.zeros_like(ball_vel)
+        self._ball_launched[ball_ids] = True
         return ball_vel
 
     # ------------------------------------------------------------------
@@ -873,55 +1505,98 @@ class GoalkeeperEnv(DirectRLEnv):
         return net[:, self._feet_sensor_ids]
 
     def _reward_eereach(self):
+        # Pay only while the ball is still in front and untouched. The flight
+        # is ~0.4 s of a 3 s episode; scoring the whole episode let a hand
+        # resting near the landing spot farm this term after the ball had gone.
+        # Body lateral speed is not a multiplier: shuffling was outscoring an
+        # actual arm extension.
         ball_pos = self.ball.data.root_pos_w.torch
-        ball_lin_vel = self.ball.data.root_lin_vel_w.torch
-        origins = self.scene.env_origins
-        body_lin_vel = self.robot.data.body_lin_vel_w.torch
-
-        phase1 = (
-            (ball_pos[:, 0] - origins[:, 0] > 1.5) & (ball_lin_vel[:, 0] - self.ball_vel < 2.0)
-        ).nonzero(as_tuple=False).flatten()
-
-        taskrew = torch.zeros(self.num_envs, device=self.device)
-        end_target_local = self.end_target - self.torso_pos
-        asidegoal = torch.clip(end_target_local[:, 1], -1.0, 1.0)
-        asidegoal[torch.abs(asidegoal) < 0.3] = 0.0
-        verticalgoal = torch.clip(self.torso_pos[:, 2] - torch.clip(self.end_target[:, 2], 0.3, 1.2), 0.0, 1.0)
-        phase1_rew = 1.0 - (verticalgoal + torch.abs(asidegoal)) / 2.0
-
-        behind = (ball_pos[:, 0] - origins[:, 0] < 0.0) | (ball_lin_vel[:, 0] - self.ball_vel > 2.0)
-        jump_scale = 3.0 + 3.0 * self.curriculumupdate
-        ub_vy = body_lin_vel[:, self.upper_body_index, 1]
-        ub_vz = body_lin_vel[:, self.upper_body_index, 2]
-
-        vel_sigma = taskrew.clone()
-        vel_sigma[self.end_regions == 0] = 1 + 3.0 * torch.clip(ub_vy[self.end_regions == 0], 0.0, 3.0)
-        vel_sigma[self.end_regions == 1] = 1 - 3.0 * torch.clip(ub_vy[self.end_regions == 1], -3.0, 0.0)
-        vel_sigma[self.end_regions == 4] = 1 + 3.0 * torch.clip(ub_vy[self.end_regions == 4], 0.0, 3.0)
-        vel_sigma[self.end_regions == 5] = 1 - 3.0 * torch.clip(ub_vy[self.end_regions == 5], -3.0, 0.0)
-        vel_sigma[self.end_regions == 2] = 1 + jump_scale * torch.clip(ub_vz[self.end_regions == 2], 0.0, 3.0)
-        vel_sigma[self.end_regions == 3] = 1 + jump_scale * torch.clip(ub_vz[self.end_regions == 3], 0.0, 3.0)
-        vel_sigma[behind] = 2.0
-
-        taskrew = 1 - 1 / (1 + torch.exp(-self.curriculumsigma * (self.dist - self.cfg.reach_th)))
-        taskrew = taskrew * vel_sigma
-        taskrew[phase1] = phase1_rew[phase1]
-        return taskrew * (1 - torch.clip(torch.sum(torch.square(self.projected_gravity[:, :2]), dim=1), 0.0, 1.0))
+        goal_x = self._goal_plane_x()
+        in_flight = (ball_pos[:, 0] - goal_x > 0.05) & (self.stop_flag == 0)
+        hand_reach = torch.exp(-self.dist / 0.25)
+        upright = 1.0 - torch.clip(torch.sum(torch.square(self.projected_gravity[:, :2]), dim=1), 0.0, 1.0)
+        return hand_reach * in_flight.float() * upright
 
     def _reward_success(self):
-        return (self.success_flag + 1.0) * (self.dist < self.cfg.strict_th)
+        # One-shot. success_flag stays 1 for the rest of the episode; paying it
+        # every step turned one rare save into ~+1800 and swamped the batch.
+        # stopball sets the flag after this function in the same step, so the
+        # bonus lands on the following step.
+        fresh = (self.success_flag > 0.0) & (self.success_rewarded == 0.0)
+        self.success_rewarded[fresh] = 1.0
+        return fresh.float()
 
     def _reward_stopball(self):
         ball_pos = self.ball.data.root_pos_w.torch
         ball_lin_vel = self.ball.data.root_lin_vel_w.torch
-        origins = self.scene.env_origins
-        changevel = (ball_lin_vel[:, 0] - self.ball_vel > 2.0) & ((ball_pos[:, 0] - origins[:, 0]) > 0.0)
-        stopped_ids = (changevel | ((ball_pos[:, 0] - origins[:, 0]) < 0.0)).nonzero(as_tuple=False).flatten()
-        success_ids = ((self.stop_flag == 0) & changevel).nonzero(as_tuple=False).flatten()
-        rew_stop = 1.0 * (self.stop_flag == 0) * changevel
+        goal_x = self._goal_plane_x()
+        changevel = (ball_lin_vel[:, 0] - self.ball_vel > self.cfg.stopball_changevel_th) & ((ball_pos[:, 0] - goal_x) > 0.0)
+        stopped_ids = (changevel | ((ball_pos[:, 0] - goal_x) < 0.0)).nonzero(as_tuple=False).flatten()
+        # Gate the stop on the intended effector (hand/foot) being near the
+        # ball's actual stop position AND the pelvis being far from the ball.
+        # Foot-near-ball alone can't tell a foot save from a butt block when the
+        # robot squats (butt drops next to the foot); requiring the pelvis far
+        # rejects saves where the body is the blocking surface. A body/torso
+        # block gets 0 reward + a matching penalty and isn't counted as success.
+        eff_near_ball = torch.norm(ball_pos - self.effector_pos, dim=-1) < self.cfg.stopball_reach_th
+        pelvis_far_ball = torch.norm(ball_pos - self.pelvis_pos, dim=-1) > self.cfg.stopball_pelvis_far_th
+        legit_save = eff_near_ball & pelvis_far_ball
+        first_stop = (self.stop_flag == 0) & changevel
+        # Grade the legit-save reward by how fully the ball was stopped.
+        # changevel only checks the x-velocity reversal, so a ball deflected in
+        # x but still sliding sideways in y would otherwise earn the full
+        # +stopball. A true full stop (residual speed norm below threshold) gets
+        # +1; a mere x-deflection that leaves the ball still moving gets a
+        # reduced fraction (stopball_partial_frac, default 0.5) so the policy
+        # gets a clear gradient toward fully killing the ball's velocity rather
+        # than just deflecting it in x.
+        residual_speed = torch.norm(ball_lin_vel, dim=-1)
+        # Fraction of the launch speed the contact removed. A 9 m/s shot slowed
+        # to 6 m/s scores 0.33; slowed to 3 m/s scores 0.67. The old binary
+        # (full credit only under 1 m/s, otherwise a flat 0.5) paid a light tap
+        # the same as a real block, so the hand never learned to absorb.
+        incoming = self.ball_launch_speed.clamp(min=1.0)
+        save_grade = ((incoming - residual_speed) / incoming).clamp(0.0, 1.0)
+        full_stop = residual_speed < float(self.cfg.stopball_success_speed)
+        # Legit foot/hand save: +stopball (graded by residual speed). Body/torso
+        # block: a SMALL penalty (0.125 * stopball = -10 at scale 80), NOT
+        # -stopball. A full -stopball traps the keeper in negative territory:
+        # standing in the goal means the ball naturally hits its legs/body
+        # (passive block), and -80/step for those passive contacts leaves no
+        # room to explore foot saves. -10 keeps a mild "don't present the body"
+        # nudge without locking the policy into the squat-and-freeze local optimum.
+        rew_stop = save_grade * first_stop * legit_save - 0.125 * first_stop * (~legit_save)
+        # success_flag (and thus the success metric + _reward_success) only
+        # counts FULL stops — a ball still sliding sideways is not a completed
+        # save. Partial/x-only deflections still earn the graded stopball
+        # reward above, so the gradient is preserved without inflating the
+        # reported success rate.
+        success_ids = (first_stop & legit_save & full_stop).nonzero(as_tuple=False).flatten()
         self.success_flag[success_ids] = 1.0
         self.stop_flag[stopped_ids] = 1.0
         return rew_stop
+
+    def _reward_ball_lateral_vel(self):
+        """Dense shaping penalty on residual lateral (y) ball speed AFTER contact.
+
+        Original version fired whenever the effector was near the ball, which
+        also penalised the legitimate approach phase (the ball is supposed to
+        be moving laterally while the keeper intercepts it). This redesigned
+        version fires only once the ball has been contacted (stop_flag set by
+        _reward_stopball's changevel/ball-behind gate) AND the effector is
+        still near the ball AND the ball is not yet fully stopped. It targets
+        the actual failure mode — a ball touched/deflected in x but still
+        sliding sideways — giving a continuous gradient toward fully killing
+        the lateral velocity. Returns 0 during free flight and approach.
+        """
+        ball_pos = self.ball.data.root_pos_w.torch
+        ball_lin_vel = self.ball.data.root_lin_vel_w.torch
+        eff_near_ball = torch.norm(ball_pos - self.effector_pos, dim=-1) < self.cfg.stopball_reach_th
+        post_contact = self.stop_flag > 0
+        residual_speed = torch.norm(ball_lin_vel, dim=-1)
+        not_stopped = residual_speed >= self.cfg.stopball_max_residual_speed
+        lateral_speed = torch.abs(ball_lin_vel[:, 1])
+        return lateral_speed * (post_contact & eff_near_ball & not_stopped).float()
 
     def _reward_feetorientaion(self):
         body_quat = self.robot.data.body_quat_w.torch
@@ -958,19 +1633,31 @@ class GoalkeeperEnv(DirectRLEnv):
     def _reward_postorientation(self):
         ball_pos = self.ball.data.root_pos_w.torch
         ball_lin_vel = self.ball.data.root_lin_vel_w.torch
-        behind = (ball_pos[:, 0] - self.scene.env_origins[:, 0] < 0.0) | (
+        behind = (ball_pos[:, 0] - self._goal_plane_x() < 0.0) | (
             ball_lin_vel[:, 0] - self.ball_vel > 2.0
         )
         return torch.exp(torch.sum(torch.square(self.projected_gravity[:, :2]), dim=1) * -3) * behind
 
     def _reward_penalize_kneeheight(self):
         z = self.robot.data.body_pos_w.torch[:, self.knee_indices, 2]
-        return (torch.min(z, dim=-1).values < 0.15).float()
+        return (torch.min(z, dim=-1).values < self.cfg.penalize_knee_height_threshold).float()
+
+    def _reward_penalize_pelvislow(self):
+        """Penalise the pelvis dropping below a standing height.
+
+        Complements _reward_penalize_kneeheight: a hip-flex squat (the
+        squat-and-freeze local optimum) keeps the knees above the knee-height
+        threshold while dropping the pelvis toward the ball, so knee-height
+        alone can't catch it. This fires 1.0 whenever the pelvis world z falls
+        below penalize_pelvis_low_threshold, directly taxing the crouch that
+        lets the keeper body-block ground balls instead of stepping to save.
+        """
+        return (self.pelvis_pos[:, 2] < self.cfg.penalize_pelvis_low_threshold).float()
 
     def _reward_postangvel(self):
         ball_pos = self.ball.data.root_pos_w.torch
         ball_lin_vel = self.ball.data.root_lin_vel_w.torch
-        behind = (ball_pos[:, 0] - self.scene.env_origins[:, 0] < 0.0) | (
+        behind = (ball_pos[:, 0] - self._goal_plane_x() < 0.0) | (
             ball_lin_vel[:, 0] - self.ball_vel > 2.0
         )
         return torch.exp(torch.sum(torch.square(self.base_ang_vel[:, :2]), dim=1) * -3) * behind
@@ -978,7 +1665,7 @@ class GoalkeeperEnv(DirectRLEnv):
     def _reward_postlinvel(self):
         ball_pos = self.ball.data.root_pos_w.torch
         ball_lin_vel = self.ball.data.root_lin_vel_w.torch
-        behind = (ball_pos[:, 0] - self.scene.env_origins[:, 0] < 0.0) | (
+        behind = (ball_pos[:, 0] - self._goal_plane_x() < 0.0) | (
             ball_lin_vel[:, 0] - self.ball_vel > 2.0
         )
         return torch.exp(torch.sum(torch.square(self.base_lin_vel[:, 0:1]), dim=1) * -3) * behind
@@ -986,7 +1673,7 @@ class GoalkeeperEnv(DirectRLEnv):
     def _reward_postupperdofpos(self):
         ball_pos = self.ball.data.root_pos_w.torch
         ball_lin_vel = self.ball.data.root_lin_vel_w.torch
-        behind = (ball_pos[:, 0] - self.scene.env_origins[:, 0] < 0.0) | (
+        behind = (ball_pos[:, 0] - self._goal_plane_x() < 0.0) | (
             ball_lin_vel[:, 0] - self.ball_vel > 2.0
         )
         dof_pos = self.robot.data.joint_pos.torch
@@ -999,7 +1686,7 @@ class GoalkeeperEnv(DirectRLEnv):
     def _reward_postwaistdofpos(self):
         ball_pos = self.ball.data.root_pos_w.torch
         ball_lin_vel = self.ball.data.root_lin_vel_w.torch
-        behind = (ball_pos[:, 0] - self.scene.env_origins[:, 0] < 0.0) | (
+        behind = (ball_pos[:, 0] - self._goal_plane_x() < 0.0) | (
             ball_lin_vel[:, 0] - self.ball_vel > 2.0
         )
         dof_pos = self.robot.data.joint_pos.torch
@@ -1010,13 +1697,40 @@ class GoalkeeperEnv(DirectRLEnv):
         return torch.exp(-3 * mse) * behind
 
     def _reward_stayonline(self):
-        return torch.clip(torch.abs(self.torso_pos[:, 0] - self.scene.env_origins[:, 0]), 0.2, 1.2) - 0.2
+        return torch.clip(torch.abs(self.torso_pos[:, 0] - self._goal_plane_x()), 0.2, 1.2) - 0.2
 
     def _reward_noretreat(self):
         return -1 * torch.clip(self.base_lin_vel[:, 0], -1.0, 0.0)
 
+    def _reward_alive(self):
+        """Upright survival bonus for stand-stage finetune (always-on dense signal)."""
+        tilt = torch.sum(torch.square(self.projected_gravity[:, :2]), dim=1)
+        return torch.exp(tilt * -5.0)
+
+    def _reward_termination(self):
+        """One-shot fall penalty. Timeout is not a fall (uses reset_terminated)."""
+        terminated = getattr(self, "reset_terminated", None)
+        if terminated is None:
+            return torch.zeros(self.num_envs, device=self.device)
+        return terminated.float()
+
     def _reward_ang_vel_xy(self):
         return torch.sum(torch.square(self.base_ang_vel[:, :2]), dim=1)
+
+    def _reward_ang_vel_yaw(self):
+        # Penalise yaw (z) angular velocity -- the keeper should face +x and
+        # step to the ball, not spin on one foot to present the body. ang_vel_xy
+        # only covers pitch/roll, so yaw was effectively free.
+        return torch.square(self.base_ang_vel[:, 2])
+
+    def _reward_faceforward(self):
+        # Penalise the torso yaw angle deviating from facing +x (toward the
+        # ball). A spin that settles at a rotated pose has ~0 yaw rate, so the
+        # rate penalty alone won't fix a held rotation; this keeps the chest
+        # pointed forward. Returns 0 when facing +x, up to 1 when turned 90 deg.
+        torso_quat = self.robot.data.body_quat_w.torch[:, self.torso_index]
+        forward = quat_apply(torso_quat, self._unit_x)
+        return torch.square(forward[:, 1])
 
     def _reward_dof_acc(self):
         dof_vel = self.robot.data.joint_vel.torch

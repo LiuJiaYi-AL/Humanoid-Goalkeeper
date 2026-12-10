@@ -30,7 +30,15 @@ from isaaclab.app import add_launcher_args, launch_simulation
 from isaaclab_tasks.utils import resolve_task_config, setup_preset_cli
 
 from goalkeeper.rl.utils.checkpoint import GYM_REFERENCE_CKPT, validate_actor_critic_checkpoint
-from goalkeeper.tasks.direct.goalkeeper.tuning_presets import apply_reward_preset
+from goalkeeper.tasks.direct.goalkeeper.goalkeeper_env_cfg import (
+    AMP_STYLE_KEYS,
+    apply_recorded_ball_setup,
+)
+from goalkeeper.tasks.direct.goalkeeper.tuning_presets import (
+    apply_play_overrides,
+    apply_reward_preset,
+    apply_stage1b_overrides,
+)
 
 parser = argparse.ArgumentParser(description="Evaluate goalkeeper HIMPPO / baselines.")
 parser.add_argument("--num_envs", type=int, default=64, help="Parallel envs for eval.")
@@ -59,9 +67,74 @@ parser.add_argument(
 )
 parser.add_argument("--seed", type=int, default=1, help="RNG seed.")
 parser.add_argument("--json_out", type=str, default=None, help="Optional path to write metrics JSON.")
+parser.add_argument(
+    "--ball_trajectory_file",
+    type=str,
+    default=None,
+    help=(
+        "Optional recorded kicked-ball trajectory file (from record_kicked_balls.py). "
+        "When set, eval serves balls from recordings instead of the synthetic "
+        "ballistic server -- use this to evaluate recorded-ball checkpoints "
+        "(stage-1b / stage-2) under the same ball distribution as training."
+    ),
+)
+parser.add_argument(
+    "--recorded_ball_start_x",
+    type=float,
+    default=None,
+    help="Override the x-distance (m) at which recorded balls spawn (with --ball_trajectory_file).",
+)
+parser.add_argument(
+    "--recorded_ball_lateral_shift",
+    type=float,
+    default=0.0,
+    help="Rigid lateral (y) shift (m) applied to every recorded ball (with --ball_trajectory_file).",
+)
+parser.add_argument(
+    "--styles",
+    type=str,
+    default=None,
+    help=f"Comma-separated AMP styles to spawn (with --ball_trajectory_file). Choices: {', '.join(AMP_STYLE_KEYS)}.",
+)
+parser.add_argument(
+    "--stage1b",
+    action="store_true",
+    default=False,
+    help=(
+        "Evaluate with stage-1b kinematic slow-motion replay (requires "
+        "--ball_trajectory_file). The ball follows the exact recorded path at a "
+        "stretched clock (--recorded_ball_vel_scale < 1). Use the same vel_scale "
+        "as training so eval matches the stage-1b scenario."
+    ),
+)
+parser.add_argument(
+    "--recorded_ball_vel_scale",
+    type=float,
+    default=None,
+    help="Stage-1b kinematic replay time-stretch (only with --stage1b). Defaults to the stage1b preset (0.3).",
+)
+parser.add_argument(
+    "--keeper_lock_s",
+    type=float,
+    default=None,
+    help="Freeze the keeper root and joints for this many seconds after each "
+    "reset (cosoccer keeper lock). Default is the env cfg (4.2). 0 disables.",
+)
+parser.add_argument(
+    "--keeper_ball_trigger_s",
+    type=float,
+    default=None,
+    help="Seconds after each reset before the ball is launched, matching the "
+    "kicker strike-frame ball-trigger time (measured 3.68 s). Independent of "
+    "--keeper_lock_s. 0 launches at reset.",
+)
 add_launcher_args(parser)
-# AppLauncher uses enable_cameras / livestream flags; headless is the Kit default for CLI.
-parser.set_defaults(headless=True)
+parser.add_argument(
+    "--headless",
+    action="store_true",
+    default=True,
+    help="Compatibility flag (default: on). Omit --visualizer kit to run without GUI.",
+)
 args_cli, hydra_args = setup_preset_cli(parser)
 sys.argv = [sys.argv[0]] + hydra_args
 
@@ -97,11 +170,47 @@ def main():
         env_cfg.scene.num_envs = args_cli.num_envs
         if getattr(args_cli, "device", None) is not None:
             env_cfg.sim.device = args_cli.device
-        env_cfg.play = True
-        env_cfg.add_noise = False
+        env_cfg.play = True  # play mode: disable randomization / relax termination
         env_cfg.amp.enabled = True
         apply_reward_preset(env_cfg, args_cli.reward_preset)
         env_cfg.reward_preset = args_cli.reward_preset
+        # Apply play stability overrides explicitly (GoalkeeperEnv no longer does
+        # this in __init__, so each play entry point must call it itself).
+        apply_play_overrides(env_cfg)
+        if args_cli.keeper_lock_s is not None:
+            env_cfg.keeper_lock_s = args_cli.keeper_lock_s
+        if args_cli.keeper_ball_trigger_s is not None:
+            env_cfg.keeper_ball_trigger_s = args_cli.keeper_ball_trigger_s
+
+        # Optional recorded-ball replay (eval recorded-ball checkpoints under
+        # the same ball distribution / placement as training).
+        if args_cli.ball_trajectory_file is not None:
+            if not os.path.isfile(args_cli.ball_trajectory_file):
+                raise FileNotFoundError(args_cli.ball_trajectory_file)
+            if args_cli.styles is not None:
+                styles = [s.strip() for s in args_cli.styles.split(",") if s.strip()]
+                unknown = [s for s in styles if s not in AMP_STYLE_KEYS]
+                if not styles:
+                    raise ValueError("--styles is empty; pass at least one style name.")
+                if unknown:
+                    raise ValueError(f"Unknown styles {unknown}. Choose from {list(AMP_STYLE_KEYS)}.")
+                env_cfg.amp.styles = styles
+            apply_recorded_ball_setup(
+                env_cfg,
+                args_cli.ball_trajectory_file,
+                start_x=args_cli.recorded_ball_start_x,
+                lateral_shift=float(args_cli.recorded_ball_lateral_shift or 0.0),
+            )
+        if args_cli.stage1b:
+            if args_cli.ball_trajectory_file is None:
+                raise ValueError("--stage1b requires --ball_trajectory_file (kinematic replay needs recorded trajectories).")
+            apply_stage1b_overrides(env_cfg)
+            if args_cli.recorded_ball_vel_scale is not None:
+                env_cfg.recorded_ball_vel_scale = float(args_cli.recorded_ball_vel_scale)
+            print(
+                f"[INFO] Stage-1b kinematic eval: vel_scale="
+                f"{env_cfg.recorded_ball_vel_scale:.2f} (ball follows recorded path, slowed)"
+            )
 
         train_cfg = HIMPPORunnerCfg()
         env = gym.make(args_cli.task, cfg=env_cfg)
@@ -177,6 +286,13 @@ def main():
             "num_envs": env.num_envs,
             "num_episodes": len(ep_rewards),
             "steps": steps,
+            "ball_trajectory_file": args_cli.ball_trajectory_file,
+            "recorded_ball_start_x": args_cli.recorded_ball_start_x,
+            "recorded_ball_lateral_shift": float(args_cli.recorded_ball_lateral_shift or 0.0),
+            "stage1b": bool(args_cli.stage1b),
+            "recorded_ball_kinematic": bool(getattr(env_cfg, "recorded_ball_kinematic", False)),
+            "recorded_ball_vel_scale": float(getattr(env_cfg, "recorded_ball_vel_scale", 1.0)),
+            "styles": list(env_cfg.amp.styles) if args_cli.ball_trajectory_file is not None else None,
             "mean_episode_reward": sum(ep_rewards) / n,
             "mean_episode_length": sum(ep_lengths) / n,
             "success_rate": success_rate,

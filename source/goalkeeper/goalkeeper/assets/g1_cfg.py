@@ -18,6 +18,11 @@ from isaaclab.assets.articulation import ArticulationCfg
 
 from .paths import G1_URDF_PATH, G1_USD_DIR, G1_USD_PATH
 
+# Provisional pelvis height before foot-planting correction at reset.
+G1_INIT_ROOT_Z = 0.8
+# Approximate ankle_roll_link → sole offset in the foot link frame (z-up).
+G1_FOOT_SOLE_OFFSET_Z = 0.036
+
 # Joint order matches Unitree g1_29.urdf / Isaac Gym dof ordering used by init_pos.
 G1_JOINT_NAMES: list[str] = [
     "left_hip_pitch_joint",
@@ -197,7 +202,7 @@ def _make_g1_spawn_cfg() -> sim_utils.UrdfFileCfg | sim_utils.UsdFileCfg:
             target_type="none",  # effort mode; PD applied in env
             gains=sim_utils.UrdfConverterCfg.JointDriveCfg.PDGainsCfg(stiffness=0.0, damping=0.0),
         ),
-        collision_type="Convex Hull",
+        collider_type="convex_hull",
         merge_fixed_joints=False,  # keep rubber hands as separate bodies
         self_collision=True,
     )
@@ -223,7 +228,7 @@ _WAIST_EFFORT = {
 G1_GOALKEEPER_CFG = ArticulationCfg(
     spawn=_make_g1_spawn_cfg(),
     init_state=ArticulationCfg.InitialStateCfg(
-        pos=(0.0, 0.0, 0.8),
+        pos=(0.0, 0.0, G1_INIT_ROOT_Z),
         rot=(0.0, 0.0, 0.0, 1.0),  # xyzw identity — facing +x (ball approach)
         joint_pos=G1_DEFAULT_JOINT_POS,
         joint_vel={".*": 0.0},

@@ -5,8 +5,9 @@
 
 """Soccer ball RigidObjectCfg for the goalkeeper task.
 
-Matches ``ball.urdf`` (radius 0.1 m, mass 0.1 kg). Prefers a local converted USD;
-falls back to an in-memory ``SphereCfg`` spawn that is physically equivalent.
+Matches the cosoccer recording ball (``soccer.usda``): radius 0.11 m, mass 0.4 kg,
+restitution 1.0, friction 0.1. Spawned as a sphere with those parameters. The
+converted ``ball.urdf`` USD is r=0.1 m / 0.1 kg and is not used.
 """
 
 from __future__ import annotations
@@ -14,13 +15,15 @@ from __future__ import annotations
 import isaaclab.sim as sim_utils
 from isaaclab.assets import RigidObjectCfg
 
-from .paths import BALL_USD_PATH
+BALL_RADIUS = 0.11
+BALL_MASS = 0.4
+# soccer.usda PhysicsMaterial on the ball geom.
+BALL_RESTITUTION = 1.0
+BALL_STATIC_FRICTION = 0.1
+BALL_DYNAMIC_FRICTION = 0.1
 
-BALL_RADIUS = 0.1
-BALL_MASS = 0.1
 
-
-def _make_ball_spawn_cfg() -> sim_utils.UsdFileCfg | sim_utils.SphereCfg:
+def _make_ball_spawn_cfg() -> sim_utils.SphereCfg:
     rigid_props = sim_utils.RigidBodyPropertiesCfg(
         rigid_body_enabled=True,
         disable_gravity=False,
@@ -35,23 +38,12 @@ def _make_ball_spawn_cfg() -> sim_utils.UsdFileCfg | sim_utils.SphereCfg:
     physics_material = sim_utils.RigidBodyMaterialCfg(
         friction_combine_mode="multiply",
         restitution_combine_mode="multiply",
-        static_friction=0.5,
-        dynamic_friction=0.5,
-        restitution=0.5,
+        static_friction=BALL_STATIC_FRICTION,
+        dynamic_friction=BALL_DYNAMIC_FRICTION,
+        restitution=BALL_RESTITUTION,
     )
-    visual_material = sim_utils.PreviewSurfaceCfg(diffuse_color=(0.95, 0.95, 0.95))
+    visual_material = sim_utils.PreviewSurfaceCfg(diffuse_color=(0.2, 0.6, 0.9))
 
-    # Prefer URDF→USD output from scripts/convert_assets_to_usd.py.
-    if BALL_USD_PATH.is_file():
-        return sim_utils.UsdFileCfg(
-            usd_path=str(BALL_USD_PATH),
-            rigid_props=rigid_props,
-            mass_props=mass_props,
-            collision_props=collision_props,
-            physics_material=physics_material,
-        )
-
-    # Physically equivalent to ball.urdf (r=0.1 m, m=0.1 kg) when USD is absent.
     return sim_utils.SphereCfg(
         radius=BALL_RADIUS,
         rigid_props=rigid_props,
@@ -71,4 +63,4 @@ BALL_CFG = RigidObjectCfg(
         ang_vel=(0.0, 0.0, 0.0),
     ),
 )
-"""Goalkeeper ball (URDF→USD or SphereCfg equivalent)."""
+"""Goalkeeper ball, same mass / radius / material as the recorded soccer ball."""

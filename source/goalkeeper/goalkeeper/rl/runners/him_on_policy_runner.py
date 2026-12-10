@@ -43,6 +43,7 @@ from goalkeeper.rl.modules import AMP, ActorCritic
 from goalkeeper.rl.env import VecEnv
 from goalkeeper.rl.utils import store_code_state
 from goalkeeper.rl.utils.utils import Normalizer
+from goalkeeper.tasks.direct.goalkeeper.goalkeeper_env_cfg import AMP_STYLE_TO_REGION
 from copy import copy, deepcopy
 import warnings
 
@@ -70,13 +71,19 @@ class HIMOnPolicyRunner:
         self.actor_history_length = self.env.actor_history_length
         
         actor_critic_class = eval(self.cfg["policy_class_name"]) # ActorCritic
+        # max_noise_std is a runner/finetune knob, not an ActorCritic ctor arg.
+        policy_kwargs = dict(self.policy_cfg)
+        max_noise_std = policy_kwargs.pop("max_noise_std", None)
         actor_critic: ActorCritic = actor_critic_class( 
                                                         self.num_actor_obs,
                                                         self.num_critic_obs,
                                                         self.env.num_one_step_obs,
                                                         self.actor_history_length,
                                                         self.env.num_actions,
-                                                        **self.policy_cfg).to(self.device)
+                                                        **policy_kwargs).to(self.device)
+        if max_noise_std is not None:
+            actor_critic.max_noise_std = float(max_noise_std)
+            actor_critic.clamp_std()
 
         self.amp_cfg = train_cfg["amp"]
         self.amp_coef = self.amp_cfg['amp_coef']
@@ -147,6 +154,16 @@ class HIMOnPolicyRunner:
 
         start_iter = self.current_learning_iteration
         tot_iter = start_iter + num_learning_iterations
+        early_ratio = self.cfg.get("early_stop_length_ratio")
+        early_patience = int(self.cfg.get("early_stop_patience", 0) or 0)
+        early_min_iters = int(self.cfg.get("early_stop_min_iters", 0) or 0)
+        freeze_std_iters = int(self.cfg.get("freeze_noise_std_iters", 0) or 0)
+        frozen_std = None
+        if freeze_std_iters > 0:
+            frozen_std = self.alg.actor_critic.std.detach().clone()
+            print(f"[INFO] Freezing actor std for first {freeze_std_iters} iters (mean={frozen_std.mean().item():.4f})")
+        baseline_length = None
+        bad_length_iters = 0
         for it in range(start_iter, tot_iter):
             start = time.time()
             # Rollout
@@ -168,25 +185,29 @@ class HIMOnPolicyRunner:
                     num_envs = obs.shape[0]
                     amp_reward = torch.zeros(num_envs, device=obs.device)
 
-                    motion_ids = 3 * critic_obs[:,self.alg.actor_critic.num_one_step_obs + 3]
-                    for motion_key, motion_val in zip(
-                        ["lefthand", "righthand", "leftjump", "rightjump", "leftstep", "rightstep"],
-                        [0, 1, 2, 3, 4, 5]
-                    ):
-                        mask = motion_ids == motion_val
-                        if mask.any():
-                            rew = self.alg.amp[motion_key].predict_reward(
-                                amp_state_[mask], normalizer=self.alg.amp_normalizer
-                            ).squeeze(1) * 0.5
-                            amp_reward[mask] = rew
-                    
- 
+                    if self.amp_coef > 0.0 and self.alg.amp:
+                        motion_ids = 3 * critic_obs[:, self.alg.actor_critic.num_one_step_obs + 3]
+                        for motion_key, disc in self.alg.amp.items():
+                            mask = motion_ids == AMP_STYLE_TO_REGION[motion_key]
+                            if mask.any():
+                                rew = disc.predict_reward(
+                                    amp_state_[mask], normalizer=self.alg.amp_normalizer
+                                ).squeeze(1) * 0.5
+                                amp_reward[mask] = rew
+                        # Reference clips are the save. Drop the standing frames so
+                        # "not currently diving" is not scored as a failed imitation.
+                        amp_env = getattr(self.env, "unwrapped", None)
+                        if amp_env is not None and hasattr(amp_env, "get_amp_reward_mask"):
+                            amp_reward = amp_reward * amp_env.get_amp_reward_mask()
 
                     next_critic_obs = critic_obs.clone().detach()
                     next_critic_obs[termination_ids] = termination_privileged_obs.clone().detach()
 
-                    rewards = amp_reward * self.amp_coef + raw_rewards * (1 - self.amp_coef)
-                    # rewards = amp_reward * self.amp_coef + raw_rewards
+                    # Bonus on top of the task, not a mix that shrinks the task
+                    # when the pose is not yet the reference. A convex mix with
+                    # a near-zero AMP reward just taxes standing and never pulls
+                    # the arms, which is why raising the coefficient did nothing.
+                    rewards = raw_rewards + amp_reward * self.amp_coef
                     
                     self.alg.process_env_step(rewards, dones, infos, next_critic_obs)
                 
@@ -216,6 +237,9 @@ class HIMOnPolicyRunner:
                 self.alg.compute_returns(critic_obs)
 
             mean_value_loss, mean_surrogate_loss, mean_est_loss, mean_region_loss, amp_loss, expert_loss, policy_loss = self.alg.update()
+            if frozen_std is not None and (it - start_iter) < freeze_std_iters:
+                with torch.no_grad():
+                    self.alg.actor_critic.std.copy_(frozen_std)
             stop = time.time()
             learn_time = stop - start
             if self.log_dir is not None:
@@ -231,6 +255,28 @@ class HIMOnPolicyRunner:
                     for path in git_file_paths:
                         self.writer.save_file(path)
             self.current_learning_iteration = it
+
+            # Early-stop: mean episode length collapsed vs baseline (stand finetune).
+            if (
+                early_ratio is not None
+                and early_patience > 0
+                and len(lenbuffer) > 0
+            ):
+                mean_len = statistics.mean(lenbuffer)
+                if baseline_length is None:
+                    baseline_length = mean_len
+                    print(f"[INFO] Early-stop baseline mean_episode_length={baseline_length:.2f}")
+                elif (it - start_iter) >= early_min_iters and mean_len < baseline_length * float(early_ratio):
+                    bad_length_iters += 1
+                    if bad_length_iters >= early_patience:
+                        print(
+                            f"[WARN] Early-stop at iter {it}: mean_episode_length={mean_len:.2f} "
+                            f"< {float(early_ratio):.2f}× baseline {baseline_length:.2f} "
+                            f"for {bad_length_iters} iters."
+                        )
+                        break
+                else:
+                    bad_length_iters = 0
         
         self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(self.current_learning_iteration)))
 
@@ -386,7 +432,9 @@ class HIMOnPolicyRunner:
         state_dict = {
             "model_state_dict": self.alg.actor_critic.state_dict(),
             "optimizer_state_dict": self.alg.optimizer.state_dict(),
-            "amp_state_dict": {key: disc.state_dict() for key, disc in self.alg.amp.items()},
+            "amp_state_dict": (
+                {key: disc.state_dict() for key, disc in self.alg.amp.items()} if self.alg.amp is not None else {}
+            ),
             "amp_normalizer": self.alg.amp_normalizer,
             "iter": self.current_learning_iteration + 1,
             "infos": infos,
@@ -399,6 +447,7 @@ class HIMOnPolicyRunner:
         except TypeError:
             loaded_dict = torch.load(path, map_location=self.device)
         self.alg.actor_critic.load_state_dict(loaded_dict["model_state_dict"])
+        self.alg.actor_critic.clamp_std()
         if "amp_state_dict" in loaded_dict:
             for key, disc_state in loaded_dict["amp_state_dict"].items():
                 if key in self.alg.amp:
@@ -407,8 +456,13 @@ class HIMOnPolicyRunner:
             self.alg.amp_normalizer = loaded_dict["amp_normalizer"]
 
         if load_optimizer and "optimizer_state_dict" in loaded_dict:
-            self.alg.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
-        self.current_learning_iteration = loaded_dict["iter"]
+            try:
+                self.alg.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
+            except (ValueError, RuntimeError) as exc:
+                # Common when finetuning author Gym ckpt / fewer AMP styles than the save.
+                print(f"[WARN] Skipping optimizer load ({exc}). Policy weights are still loaded.")
+        if "iter" in loaded_dict and loaded_dict["iter"] is not None:
+            self.current_learning_iteration = int(loaded_dict["iter"])
         return loaded_dict.get("infos")
 
     def get_inference_policy(self, device=None):

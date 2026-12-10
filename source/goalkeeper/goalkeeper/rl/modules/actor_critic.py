@@ -188,6 +188,7 @@ class ActorCritic(nn.Module):
         print(f"Region MLP: {self.region_estimator}")
         # Action noise
         self.std = nn.Parameter(init_noise_std * torch.ones(num_actions))
+        self.max_noise_std = None  # optional clamp (e.g. stand finetune)
         self.distribution = None
         self.estimate_ball = None
         # disable args validation for speedup
@@ -203,6 +204,13 @@ class ActorCritic(nn.Module):
         [torch.nn.init.orthogonal_(module.weight, gain=scales[idx]) for idx, module in
          enumerate(mod for mod in sequential if isinstance(mod, nn.Linear))]
 
+    def clamp_std(self, max_std: float | None = None) -> None:
+        """Keep exploration noise from exploding during finetune."""
+        limit = self.max_noise_std if max_std is None else max_std
+        if limit is None:
+            return
+        with torch.no_grad():
+            self.std.clamp_(min=1e-3, max=float(limit))
 
     def reset(self, dones=None):
         pass

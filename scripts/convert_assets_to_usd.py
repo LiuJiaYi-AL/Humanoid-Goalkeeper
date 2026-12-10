@@ -44,7 +44,7 @@ def convert_urdf(asset_path: Path, usd_dir: Path, usd_file_name: str, fix_base: 
         fix_base=fix_base,
         force_usd_conversion=True,
         merge_fixed_joints=False,
-        collision_type="Convex Hull",
+        collider_type="convex_hull",
         self_collision=not fix_base,
         joint_drive=UrdfConverterCfg.JointDriveCfg(
             drive_type="force",
@@ -72,7 +72,13 @@ def main():
 
 
 if __name__ == "__main__":
+    import traceback
     try:
         main()
+    except BaseException:
+        traceback.print_exc()
     finally:
-        simulation_app.close()
+        try:
+            simulation_app.close()
+        except BaseException:
+            traceback.print_exc()

@@ -35,7 +35,8 @@ class HimPpoAlgorithmCfg:
     num_learning_epochs: int = 5
     num_mini_batches: int = int(LAB_TRAIN_OVERRIDES["num_mini_batches"])
     learning_rate: float = float(LAB_TRAIN_OVERRIDES["learning_rate"])
-    schedule: str = "adaptive"
+    # Fixed: adaptive KL was flooring LR at 1e-5 and spiking to 1e-2, which grew actor std.
+    schedule: str = "fixed"
     gamma: float = 0.99
     lam: float = 0.95
     desired_kl: float = 0.01

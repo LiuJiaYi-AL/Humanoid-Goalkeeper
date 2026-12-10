@@ -72,6 +72,9 @@ Defaults are **Lab-retuned** for Isaac Sim 6 + RTX 5060 8 GB (`reward_preset=lab
 # Train with HIMPPO + AMP (logs under logs/himppo/<experiment>/; writes run_config.json)
 python scripts/train_himppo.py --task=Isaac-Goalkeeper-Direct-v0 --headless
 
+# Stage-1 stand finetune (v3): parked ball, alive=200, fall penalty, catch terms off
+python scripts/train_himppo.py --finetune_stand --headless
+
 # Short debug run (smoke + TensorBoard reward curves)
 python scripts/train_himppo.py --num_envs=256 --max_iterations=50 --save_interval=25 --headless
 

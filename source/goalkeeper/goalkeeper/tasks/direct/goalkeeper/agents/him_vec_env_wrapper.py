@@ -14,6 +14,24 @@ import torch
 from goalkeeper.rl.env import VecEnv
 
 
+def _episode_log_from_extras(extras: dict) -> dict:
+    """Map Isaac Lab ``extras['log']`` onto the HIM runner's ``infos['episode']``.
+
+    ``GoalkeeperEnv`` writes per-term means as ``Episode_Reward/<name>``. The
+    runner logs ``Episode/<key>``, so the prefix is stripped.
+    """
+    episode: dict = {}
+    existing = extras.get("episode")
+    if isinstance(existing, dict):
+        episode.update(existing)
+    log = extras.get("log")
+    if isinstance(log, dict):
+        for key, value in log.items():
+            name = key[len("Episode_Reward/") :] if key.startswith("Episode_Reward/") else key
+            episode[name] = value
+    return episode
+
+
 class HimVecEnvWrapper(VecEnv):
     """Wrap ``GoalkeeperEnv`` for multi-discriminator AMP + HIMPPO.
 
@@ -81,6 +99,9 @@ class HimVecEnvWrapper(VecEnv):
         dones = (terminated | truncated).to(dtype=torch.long)
         extras = dict(extras) if extras is not None else {}
         extras["time_outs"] = truncated.to(dtype=torch.bool)
+        episode = _episode_log_from_extras(extras)
+        if episode:
+            extras["episode"] = episode
 
         termination_ids = self.unwrapped._termination_ids
         termination_privileged_obs = self.unwrapped._termination_privileged_obs

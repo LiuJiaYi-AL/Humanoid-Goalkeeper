@@ -34,6 +34,7 @@ import torch.optim as optim
 from copy import deepcopy
 from goalkeeper.rl.modules import ActorCritic
 from goalkeeper.rl.storage import HIMRolloutStorage
+from goalkeeper.tasks.direct.goalkeeper.goalkeeper_env_cfg import AMP_STYLE_KEYS, AMP_STYLE_TO_REGION
 
 class HIMPPO:
     actor_critic: ActorCritic
@@ -86,36 +87,35 @@ class HIMPPO:
         self.smoothness_upper_bound = smoothness_upper_bound
         self.smoothness_lower_bound = smoothness_lower_bound
 
-        # amp
-        self.amp = {
-            "lefthand": deepcopy(amp),
-            "righthand": deepcopy(amp),
-            "leftjump": deepcopy(amp),
-            "rightjump": deepcopy(amp),
-            "leftstep": deepcopy(amp),
-            "rightstep": deepcopy(amp)
-        }
+        # amp: only build discriminators for styles present in the motion buffer
+        self.motion_buffer = motion_buffer
+        if motion_buffer:
+            style_keys = [k for k in AMP_STYLE_KEYS if k in motion_buffer]
+        else:
+            style_keys = list(AMP_STYLE_KEYS)
+        self.amp = {key: deepcopy(amp) for key in style_keys} if amp is not None else None
 
-        for model in self.amp.values():
-            model.to(self.device)
+        if self.amp is not None:
+            for model in self.amp.values():
+                model.to(self.device)
         params = [
             {'params': self.actor_critic.parameters(), 'name': 'actor_critic'},
         ]
 
-        for key in self.amp:
-            params.append({
-                'params': self.amp[key].trunk.parameters(),
-                'weight_decay': 10e-4,
-                'name': f'amp_trunk_{key}'
-            })
-            params.append({
-                'params': self.amp[key].amp_linear.parameters(),
-                'weight_decay': 10e-2,
-                'name': f'amp_head_{key}'
-            })
+        if self.amp is not None:
+            for key in self.amp:
+                params.append({
+                    'params': self.amp[key].trunk.parameters(),
+                    'weight_decay': 10e-4,
+                    'name': f'amp_trunk_{key}'
+                })
+                params.append({
+                    'params': self.amp[key].amp_linear.parameters(),
+                    'weight_decay': 10e-2,
+                    'name': f'amp_head_{key}'
+                })
         self.optimizer = optim.Adam(params, lr=learning_rate)
         self.amp_normalizer = amp_normalizer
-        self.motion_buffer = motion_buffer
 
 
 
@@ -242,64 +242,34 @@ class HIMPPO:
 
                 loss += smooth_loss
 
-                # amp loss
-                if self.amp is not None:
-                    # import ipdb; ipdb.set_trace()
-
-                    motion_ids = 3 * critic_obs_batch[:,self.actor_critic.num_one_step_obs + 3]
+                # amp loss (skipped when amp_coef==0, e.g. stand-only finetune)
+                train_amp = self.amp is not None and any(
+                    getattr(m, "amp_coef", 0.0) > 0.0 for m in self.amp.values()
+                )
+                if train_amp:
+                    motion_ids = 3 * critic_obs_batch[:, self.actor_critic.num_one_step_obs + 3]
                     amp_expert_obs_batch_mask = torch.zeros_like(amp_obs_batch)
-                    motion_ids_0 = motion_ids == 0
-                    if motion_ids_0.any():
-                        amp_expert_obs_batch_mask[motion_ids_0] = self.motion_buffer["lefthand"].get_expert_obs(
-                            batch_size=obs_batch[motion_ids_0].shape[0]
-                        ).to(self.device)
+                    style_masks = {}
+                    for motion_key in self.amp:
+                        region_id = AMP_STYLE_TO_REGION[motion_key]
+                        motion_mask = motion_ids == region_id
+                        style_masks[motion_key] = motion_mask
+                        if motion_mask.any():
+                            amp_expert_obs_batch_mask[motion_mask] = self.motion_buffer[motion_key].get_expert_obs(
+                                batch_size=int(motion_mask.sum().item())
+                            ).to(self.device)
 
-                    motion_ids_1 = motion_ids == 1
-                    if motion_ids_1.any():
-                        amp_expert_obs_batch_mask[motion_ids_1] = self.motion_buffer["righthand"].get_expert_obs(
-                            batch_size=obs_batch[motion_ids_1].shape[0]
-                        ).to(self.device)
-
-                    motion_ids_2 = motion_ids == 2
-                    if motion_ids_2.any():
-                        amp_expert_obs_batch_mask[motion_ids_2] = self.motion_buffer["leftjump"].get_expert_obs(
-                            batch_size=obs_batch[motion_ids_2].shape[0]
-                        ).to(self.device)
-
-                    motion_ids_3 = motion_ids == 3
-                    if motion_ids_3.any():
-                        amp_expert_obs_batch_mask[motion_ids_3] = self.motion_buffer["rightjump"].get_expert_obs(
-                            batch_size=obs_batch[motion_ids_3].shape[0]
-                        ).to(self.device)
-
-                    motion_ids_4 = motion_ids == 4
-                    if motion_ids_4.any():
-                        amp_expert_obs_batch_mask[motion_ids_4] = self.motion_buffer["leftstep"].get_expert_obs(
-                            batch_size=obs_batch[motion_ids_4].shape[0]
-                        ).to(self.device)
-
-                    motion_ids_5 = motion_ids == 5
-                    if motion_ids_5.any():
-                        amp_expert_obs_batch_mask[motion_ids_5] = self.motion_buffer["rightstep"].get_expert_obs(
-                            batch_size=obs_batch[motion_ids_5].shape[0]
-                        ).to(self.device)
-
-                                        
                     amp_expert_obs_batch = self.amp_normalizer.normalize_torch(amp_expert_obs_batch_mask, self.device)
                     amp_obs_batch = self.amp_normalizer.normalize_torch(amp_obs_batch, self.device)
-            
+
                     amp_loss, expert_loss, policy_loss = 0.0, 0.0, 0.0
-                    for motion_key, motion_mask in zip(
-                        ["lefthand", "righthand", "leftjump", "rightjump" , "leftstep", "rightstep"],
-                        [motion_ids_0, motion_ids_1, motion_ids_2, motion_ids_3, motion_ids_4, motion_ids_5]
-                    ):
+                    for motion_key, motion_mask in style_masks.items():
                         if motion_mask.any():
                             loss_part, expert_loss_part, policy_loss_part = self.amp[motion_key].compute_loss(
                                 amp_obs_batch[motion_mask], amp_expert_obs_batch[motion_mask])
                             amp_loss += loss_part
                             expert_loss += expert_loss_part
                             policy_loss += policy_loss_part
-
 
                     loss += amp_loss
                     self.amp_normalizer.update(amp_obs_batch.cpu().detach().numpy())
@@ -310,6 +280,7 @@ class HIMPPO:
                 loss.backward()
                 nn.utils.clip_grad_norm_(self.actor_critic.parameters(), self.max_grad_norm)
                 self.optimizer.step()
+                self.actor_critic.clamp_std()
                 mean_value_loss += value_loss.item()
                 mean_surrogate_loss += surrogate_loss.item()
                 mean_est_loss += est_loss.item()

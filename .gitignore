@@ -78,3 +78,6 @@ model_*.pt
 # Generated URDF→USD cache (recreate with scripts/convert_assets_to_usd.py)
 source/goalkeeper/data/assets/g1/
 source/goalkeeper/data/assets/ball/
+
+# Generated eval screenshots
+scripts/_*.png
